@@ -23,7 +23,7 @@ from urllib3.util.retry import Retry
 
 
 APP_NAME = "Orderify API"
-APP_VERSION = "3.9.2"
+APP_VERSION = "3.9.3"
 STARTED_AT = time.time()
 
 CLIENT_ID = os.getenv("ETSY_API_KEY")
@@ -2493,6 +2493,46 @@ def get_receipts(*, limit, sort_order="desc", **filters):
     return shop_id, data
 
 
+def get_all_receipts(*, page_size=100, sort_order="desc", **filters):
+    """Fetch every receipt page while respecting Etsy's 100-item page limit."""
+    shop_id = get_shop_id_for_user()
+    page_size = max(1, min(int(page_size), 100))
+    offset = 0
+    combined = None
+    results = []
+    seen_ids = set()
+
+    while True:
+        params = {
+            "limit": page_size,
+            "offset": offset,
+            "sort_on": "created",
+            "sort_order": sort_order,
+            **filters,
+        }
+        response, data = etsy_request("GET", f"/shops/{shop_id}/receipts", params=params)
+        require_etsy_success(response, data, "Récupération des commandes")
+        if combined is None:
+            combined = dict(data)
+        page = data.get("results", [])
+        for receipt in page:
+            receipt_id = receipt.get("receipt_id")
+            if receipt_id is None or receipt_id not in seen_ids:
+                results.append(receipt)
+                if receipt_id is not None:
+                    seen_ids.add(receipt_id)
+        if len(page) < page_size:
+            break
+        offset += page_size
+        if offset >= 10_000:
+            raise HTTPException(502, "Pagination Etsy interrompue après 10 000 commandes")
+
+    combined = combined or {}
+    combined["results"] = results
+    combined["count"] = len(results)
+    return shop_id, combined
+
+
 @app.get("/", response_class=FileResponse, include_in_schema=False)
 def home():
     return FileResponse(INDEX_FILE)
@@ -2615,13 +2655,16 @@ def orders_full(limit: int = 10, include_thumbnails: bool = True):
 
 
 @app.get("/to-ship", tags=["orders"], dependencies=PROTECTED)
-def to_ship(limit: int = 50, include_thumbnails: bool = True):
-    shop_id, data = get_receipts(
-        limit=limit,
-        sort_order="asc",
-        was_shipped="false",
-        was_paid="true",
-    )
+def to_ship(limit: int = 50, include_thumbnails: bool = True, fetch_all: bool = False):
+    filters = {"was_shipped": "false", "was_paid": "true"}
+    if fetch_all:
+        shop_id, data = get_all_receipts(
+            page_size=limit,
+            sort_order="asc",
+            **filters,
+        )
+    else:
+        shop_id, data = get_receipts(limit=limit, sort_order="asc", **filters)
     now = time.time()
     rows = [row for receipt in data.get("results", []) for row in receipt_to_rows(receipt, include_thumbnails, now)]
     return {"shop_id": shop_id, "count_receipts_to_ship": len(data.get("results", [])), "count_rows": len(rows), "rows": rows}

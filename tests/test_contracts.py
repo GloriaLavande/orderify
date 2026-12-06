@@ -548,6 +548,24 @@ class BackendContractTests(unittest.TestCase):
         self.assertEqual(current.json(), legacy.json())
         self.assertEqual(current.json()["data"], payload)
 
+    def test_to_ship_fetch_all_paginates_past_etsy_page_limit(self):
+        response = type("Response", (), {"status_code": 200})()
+        first_page = {"count": 101, "results": [
+            {"receipt_id": index, "transactions": []} for index in range(100)
+        ]}
+        second_page = {"count": 101, "results": [
+            {"receipt_id": 100, "transactions": []}
+        ]}
+        with patch.object(backend, "get_shop_id_for_user", return_value=7), \
+             patch.object(backend, "etsy_request", side_effect=[
+                 (response, first_page), (response, second_page)
+             ]) as request:
+            result = backend.to_ship(limit=100, include_thumbnails=False, fetch_all=True)
+        self.assertEqual(result["count_receipts_to_ship"], 101)
+        self.assertEqual(request.call_count, 2)
+        self.assertEqual(request.call_args_list[0].kwargs["params"]["offset"], 0)
+        self.assertEqual(request.call_args_list[1].kwargs["params"]["offset"], 100)
+
     def test_legacy_routes_are_hidden_but_available(self):
         paths = self.client.get("/openapi.json").json()["paths"]
         expected = {
