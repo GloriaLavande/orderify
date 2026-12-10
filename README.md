@@ -45,8 +45,9 @@ uniquement sur la requête de préparation authentifiée. Ne pas journaliser
 les en-têtes de ces routes ni enregistrer les clés dans Git.
 
 - `POST /gemini-extractor/{id}/prepare` : démarre une préparation sans écriture Etsy.
-- `GET /gemini-extractor/{id}/capabilities` : vérifie la prise en charge des SKU courts sans appel Etsy ni OpenAI.
-- `GET /gemini-extractor/{id}/jobs/{job_id}` : état et, une fois prêt, PNG et inventaire à sauvegarder.
+- `GET /gemini-extractor/{id}/capabilities` : vérifie la prise en charge des SKU courts et planches numérotées sans appel Etsy ni OpenAI.
+- `GET /gemini-extractor/{id}/jobs/{job_id}` : état et, une fois prêt, PNG ou manifeste de la série et inventaire.
+- `GET /gemini-extractor/{id}/jobs/{job_id}/textures/{number}` : récupère un motif vérifié d’une série.
 - `POST /gemini-extractor/{id}/apply` : applique et relit le SKU ; avec `reconcile=true`, relit sans jamais écrire.
 
 Le vérificateur propose les SKU courts sans appel supplémentaire. Le statut

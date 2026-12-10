@@ -89,11 +89,11 @@ class ExtractorTests(unittest.TestCase):
             time.sleep(.01)
         self.fail("Préparation bloquée")
 
-    def apply(self, job, **extra):
+    def apply(self, job, sku=SKU, **extra):
         return self.client.post(self.base + "/apply", headers=HEADERS, json={
-            "job_id": job["job_id"], "sku": SKU, "inventory_sha256": job["inventory_sha256"],
+            "job_id": job["job_id"], "sku": sku, "inventory_sha256": job["inventory_sha256"],
             "texture_sha256": job["texture_sha256"], "expected_after_sha256": extractor.inventory_hash(
-                extractor.target_inventory(job["inventory"], SKU)), **extra,
+                extractor.target_inventory(job["inventory"], sku)), **extra,
         }).json()
 
     def test_auth_is_fail_closed_and_never_charges(self):
@@ -156,6 +156,94 @@ class ExtractorTests(unittest.TestCase):
         self.assertEqual(self.job()["state"], "blocked")
         self.generate.assert_not_called()
         self.assertFalse(any(method == "PUT" for method, _ in self.calls))
+
+    def configure_board(self, reject_mapping=False):
+        image = Image.new("RGB", (360, 240), "gold")
+        image.paste("teal", (180, 0, 360, 240))
+        buffer = io.BytesIO()
+        image.save(buffer, "PNG")
+        chart = (buffer.getvalue(), "image/png")
+        original = self.etsy
+
+        def photos(method, path, **kwargs):
+            response, data = original(method, path, **kwargs)
+            if path.endswith("/images"):
+                data["results"].append({"rank": 3, "listing_image_id": 72, "url_fullxfull": "chart"})
+            return response, data
+
+        self.etsy = photos
+        self.download.side_effect = lambda url: chart if url == "chart" else self.first
+        choices = [
+            {"number": 2, "left": 550, "top": 100, "right": 900, "bottom": 900},
+            {"number": 1, "left": 100, "top": 100, "right": 450, "bottom": 900},
+        ]
+        def decide(stage, photo, *others, **kwargs):
+            if stage == "eligibility":
+                return "multiple"
+            if stage == "board":
+                return choices if photo == chart else None
+            if stage == "mapping":
+                self.assertEqual(kwargs["labels"], ["Planche numérotée", "Choix n°1", "Choix n°2"])
+                return not reject_mapping
+            return True, ["VYG"]
+        self.check.side_effect = decide
+
+    def test_find_later_chart_and_generate_in_label_order_keep_existing_sku(self):
+        self.configure_board()
+        for product in self.inventory["products"]:
+            product["sku"] = "VYG"
+        job = self.job()
+        self.assertEqual(job["state"], "ready")
+        self.assertEqual(job["existing_sku"], "VYG")
+        self.assertEqual(list(job["texture_manifest"]), ["1", "2"])
+        self.assertNotIn("png_base64", job)
+        self.assertEqual([call.args[0] for call in self.download.call_args_list], ["first", "second", "chart"])
+        for call, color in zip(self.generate.call_args_list, [(255, 215, 0), (0, 128, 128)]):
+            with Image.open(io.BytesIO(call.args[0][0])) as crop:
+                self.assertEqual(crop.getpixel((0, 0)), color)
+        texture = self.client.get(self.base + "/jobs/" + job["job_id"] + "/textures/2",
+                                  headers=HEADERS)
+        self.assertEqual(texture.json()["number"], 2)
+        self.assertEqual(self.apply(job, sku="VYG")["outcome"], "applied")
+        self.assertFalse(any(method == "PUT" for method, _ in self.calls))
+
+    def test_new_series_gets_one_base_sku_on_etsy(self):
+        self.configure_board()
+        job = self.job()
+        self.assertEqual(self.apply(job, sku="VYG")["outcome"], "applied")
+        self.assertEqual({row["sku"] for row in self.inventory["products"]}, {"VYG"})
+        self.assertEqual(sum(method == "PUT" for method, _ in self.calls), 1)
+
+    def test_chart_rejected_before_generating_if_visual_mapping_is_uncertain(self):
+        self.configure_board(reject_mapping=True)
+        self.assertEqual(self.job()["state"], "blocked")
+        self.generate.assert_not_called()
+        self.assertFalse(any(method == "PUT" for method, _ in self.calls))
+
+    def test_chart_requires_every_number_exposed_by_etsy(self):
+        self.configure_board()
+        self.inventory["products"][0]["property_values"].append(
+            {"property_id": 2, "property_name": "Choose your Case style", "values": ["3"]},
+        )
+        self.assertEqual(self.job()["state"], "blocked")
+        self.generate.assert_not_called()
+
+    def test_nine_choice_reference_crop_keeps_numbers_five_and_six_distinct(self):
+        import tempfile
+        path = Path(tempfile.gettempdir()) / "codex-clipboard-57592f45-42f7-46ac-a7a4-543ef2847f4a.png"
+        if not path.is_file():
+            self.skipTest("Planche exemple non présente sur ce poste")
+        cuts = []
+        for row, (top, bottom) in enumerate([(255, 465), (520, 713), (772, 972)]):
+            for col, (left, right) in enumerate([(165, 315), (439, 585), (710, 857)]):
+                cuts.append(dict(number=row * 3 + col + 1, left=left, right=right, top=top, bottom=bottom))
+        crops = extractor.chart_crops((path.read_bytes(), "image/png"), list(reversed(cuts)))
+        self.assertEqual(list(crops), list(range(1, 10)))
+        with Image.open(io.BytesIO(crops[5][0])) as five, Image.open(io.BytesIO(crops[6][0])) as six:
+            red5, green5, _ = five.resize((1, 1)).getpixel((0, 0))
+            red6, green6, _ = six.resize((1, 1)).getpixel((0, 0))
+        self.assertGreater(red5, green5)  # cream/yellow topo
+        self.assertGreater(green6, red6)  # teal floral
 
     def test_existing_or_partial_sku_never_calls_openai(self):
         self.inventory["products"][1]["sku"] = "Already there"
