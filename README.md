@@ -59,6 +59,11 @@ La génération et la vérification des motifs se font en parallèle par défaut
 9 par défaut). Le backend attend en cas de limite de débit OpenAI confirmée ;
 il ne rejoue pas une génération après une erreur réseau ou un quota épuisé.
 
+Un refus visuel déclenche au plus une retouche du seul motif concerné, avec
+le même vérificateur. Une série incomplète ne modifie pas Etsy. Si elle peut
+être reprise, les motifs validés restent en mémoire 30 minutes sur le même
+worker ; relancer le même ID reprend uniquement les numéros manquants.
+
 Le prompt livré est `gemini_extractor_prompt.txt`. Le remplacer via
 `ORDERIFY_EXTRACTOR_PROMPT` sur Render sans changer le code. Modèles par défaut :
 `gpt-image-2.5-sunburst` et `gpt-5.6-luna`, surchargeables via

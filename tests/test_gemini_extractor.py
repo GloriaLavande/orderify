@@ -321,7 +321,43 @@ class ExtractorTests(unittest.TestCase):
             extractor.build_numbered_textures(
                 crops, "prompt", key="test", meter=Mock(), progress=Mock(), workers=2,
             )
-        self.assertEqual(self.generate.call_count, 2)
+        self.assertEqual(self.generate.call_count, 4)
+        self.assertTrue(all(call.args[0][0] in {b"\x01", b"\x02"} for call in self.generate.call_args_list))
+
+    def test_only_rejected_motif_gets_corrective_retry_and_batch_can_resume(self):
+        self.configure_board()
+        original_check = self.check.side_effect
+        attempted = []
+        block_teal = True
+        lock = threading.Lock()
+
+        def verify(stage, photo, *others, **kwargs):
+            if stage != "similarity":
+                return original_check(stage, photo, *others, **kwargs)
+            with Image.open(io.BytesIO(photo[0])) as crop:
+                teal = crop.getpixel((0, 0)) == (0, 128, 128)
+            with lock:
+                attempted.append(teal)
+            if teal and block_teal:
+                return False, [], "palette"
+            return True, ["VYG"], "none"
+
+        self.check.side_effect = verify
+        first = self.job()
+        self.assertEqual(first["state"], "blocked")
+        self.assertIn("couleurs trop différentes", first["message"])
+        self.assertIn("1 motif(s) validé(s)", first["message"])
+        self.assertEqual(attempted.count(False), 1)
+        self.assertEqual(attempted.count(True), 2)
+        self.assertTrue(any("background hue" in call.args[1] for call in self.generate.call_args_list))
+        self.assertFalse(any(method == "PUT" for method, _ in self.calls))
+        block_teal = False
+        second = self.job()
+        self.assertEqual(second["job_id"], first["job_id"])
+        self.assertEqual(second["state"], "ready")
+        self.assertEqual(list(second["texture_manifest"]), ["1", "2"])
+        self.assertEqual(attempted.count(False), 1)
+        self.assertEqual(attempted.count(True), 3)
 
     def test_openai_respects_rate_limit_but_does_not_retry_quota(self):
         limited = Mock(status_code=429, headers={"Retry-After": "1"})
