@@ -1,0 +1,177 @@
+import copy
+import io
+import sys
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from PIL import Image
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import gemini_extractor as extractor
+
+
+LISTING = 4636974806
+SKU = "TX" + "A" * 18
+HEADERS = {"X-Orderify-Key": "test-key"}
+
+
+class ExtractorTests(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(patch.stopall)
+        patch.dict("os.environ", {"OPENAI_API_KEY": "test-openai"}).start()
+        self.inventory = {key: [] for key in extractor.INVENTORY_FIELDS}
+        self.inventory.update(price_on_property=[1], quantity_on_property=[1], sku_on_property=[1])
+        self.inventory["products"] = [
+            {"sku": "", "property_values": [{"property_id": 1, "values": [style]}],
+             "offerings": [{"price": {"amount": amount, "divisor": 100}, "quantity": index + 2,
+                            "is_enabled": bool(index), "readiness_state_id": 7 + index}]}
+            for index, (style, amount) in enumerate([("No strap", 2865), ("Rotate&Detach", 2499)])
+        ]
+        self.listing = {"shop_id": 4, "title": "Case", "shipping_profile_id": 5}
+        self.calls = []
+        photo = io.BytesIO()
+        Image.new("RGB", extractor.SIZE, "blue").save(photo, "PNG")
+        self.png = photo.getvalue()
+        self.first = (b"single reference", "image/png")
+        self.download = patch.object(extractor, "download_photo", return_value=self.first).start()
+        self.check = patch.object(extractor, "check_images", return_value=True).start()
+        self.generate = patch.object(extractor, "generate_image", return_value=self.png).start()
+        self.cache = Mock()
+        self.key = "test-key"
+        self.client = TestClient(self.app())
+        self.base = f"/gemini-extractor/{LISTING}"
+
+    def app(self):
+        app = FastAPI()
+        app.include_router(extractor.make_router(
+            etsy_request=lambda *args, **kwargs: self.etsy(*args, **kwargs),
+            shop_id=lambda: 4, api_key=lambda: self.key,
+            invalidate_inventory=self.cache,
+        ))
+        return app
+
+    def etsy(self, method, path, **kwargs):
+        self.calls.append((method, path))
+        if method == "PUT":
+            self.inventory = copy.deepcopy(kwargs["json_data"])
+            return Mock(status_code=200), {}
+        if path.endswith("/images"):
+            return Mock(status_code=200), {"results": [
+                {"rank": 2, "listing_image_id": 71, "url_fullxfull": "second"},
+                {"rank": 1, "listing_image_id": 70, "url_fullxfull": "first"},
+            ]}
+        data = self.inventory if path.endswith("/inventory") else self.listing
+        return Mock(status_code=200), copy.deepcopy(data)
+
+    def job(self):
+        response = self.client.post(self.base + "/prepare", headers=HEADERS)
+        self.assertEqual(response.status_code, 202)
+        job_id = response.json()["job_id"]
+        for _ in range(50):
+            job = self.client.get(self.base + "/jobs/" + job_id, headers=HEADERS).json()
+            if job["state"] in {"ready", "blocked", "failed"}:
+                return job
+            time.sleep(.01)
+        self.fail("Préparation bloquée")
+
+    def apply(self, job, **extra):
+        return self.client.post(self.base + "/apply", headers=HEADERS, json={
+            "job_id": job["job_id"], "sku": SKU, "inventory_sha256": job["inventory_sha256"],
+            "texture_sha256": job["texture_sha256"], "expected_after_sha256": extractor.inventory_hash(
+                extractor.target_inventory(job["inventory"], SKU)), **extra,
+        }).json()
+
+    def test_auth_is_fail_closed_and_never_charges(self):
+        self.assertEqual(self.client.post(self.base + "/prepare").status_code, 401)
+        self.key = ""
+        self.assertEqual(self.client.post(self.base + "/prepare", headers=HEADERS).status_code, 503)
+        self.assertEqual(self.calls, [])
+        self.generate.assert_not_called()
+
+    def test_single_case_acceptance_and_apply_preserve_variables(self):
+        job = self.job()
+        self.assertEqual(job["state"], "ready")
+        self.download.assert_called_once_with("first")
+        self.assertEqual([call.args[0] for call in self.check.call_args_list], ["eligibility", "similarity"])
+        self.assertEqual(self.apply(job)["outcome"], "applied")
+        before = job["inventory"]
+        self.assertEqual(self.inventory, extractor.target_inventory(before, SKU))
+        for original, updated in zip(before["products"], self.inventory["products"]):
+            self.assertEqual({**original, "sku": SKU}, updated)
+        self.cache.assert_called_once_with(LISTING)
+        # Render restarted: the journal still has enough facts to verify, never write.
+        self.client = TestClient(self.app())
+        self.assertEqual(self.apply(job, reconcile=True)["outcome"], "applied")
+        self.assertEqual(len([call for call in self.calls if call[0] == "PUT"]), 1)
+
+    def test_multiple_cases_stops_before_generation(self):
+        self.check.return_value = False
+        self.assertEqual(self.job()["state"], "blocked")
+        self.generate.assert_not_called()
+        self.assertFalse(any(method == "PUT" for method, _ in self.calls))
+
+    def test_existing_or_partial_sku_never_calls_openai(self):
+        self.inventory["products"][1]["sku"] = "Already there"
+        self.assertEqual(self.job()["state"], "blocked")
+        self.download.assert_not_called()
+        self.check.assert_not_called()
+
+    def test_changed_photo_or_inventory_blocks_before_write(self):
+        for change in ("photo", "inventory"):
+            with self.subTest(change=change):
+                job = self.job()
+                if change == "photo":
+                    self.download.return_value = (b"new image", "image/png")
+                else:
+                    self.inventory["products"][0]["offerings"][0]["quantity"] += 1
+                self.assertEqual(self.apply(job)["outcome"], "not_applied")
+        self.assertFalse(any(method == "PUT" for method, _ in self.calls))
+
+    def test_checker_rejection_never_returns_png(self):
+        self.check.side_effect = [True, False]
+        job = self.job()
+        self.assertEqual(job["state"], "blocked")
+        self.assertNotIn("png_base64", job)
+
+    def test_definitive_etsy_rejection_requires_readback(self):
+        job = self.job()
+        original = self.etsy
+        self.etsy = lambda method, path, **kwargs: (
+            (Mock(status_code=422), {}) if method == "PUT" else original(method, path, **kwargs)
+        )
+        self.assertEqual(self.apply(job)["outcome"], "not_applied")
+        self.assertEqual(self.apply(job, reconcile=True)["outcome"], "not_applied")
+
+    def test_reconcile_cancels_an_apply_that_never_reached_the_backend(self):
+        job = self.job()
+        self.assertEqual(self.apply(job, reconcile=True)["outcome"], "not_applied")
+        self.assertIn("detail", self.apply(job))  # a delayed original apply is refused
+        self.assertFalse(any(method == "PUT" for method, _ in self.calls))
+
+    def test_lost_etsy_response_with_unchanged_inventory_is_not_proof_of_failure(self):
+        job = self.job()
+        original = self.etsy
+
+        def disconnected(method, path, **kwargs):
+            if method == "PUT":
+                raise TimeoutError
+            return original(method, path, **kwargs)
+
+        self.etsy = disconnected
+        self.assertEqual(self.apply(job)["outcome"], "uncertain")
+
+    def test_photo_fixtures_when_available(self):
+        # Actual visual judgment is tested after deployment; offline fixtures
+        # exercise format decoding, using the tester's attached files if present.
+        names = ["codex-clipboard-87ee6ecc-25d7-4120-afac-e745e675044c.png",
+                 "codex-clipboard-025134d1-9f6b-4a3f-87ea-da55f26332fa.png"]
+        import tempfile
+        files = [Path(tempfile.gettempdir()) / name for name in names]
+        if not all(path.exists() for path in files):
+            self.skipTest("Captures du chat non présentes sur ce poste")
+        for path in files:
+            self.assertTrue(extractor.inspect_image(path.read_bytes()).startswith("image/"))

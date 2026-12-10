@@ -21,6 +21,11 @@ from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
+if __package__:
+    from .gemini_extractor import make_router as make_extractor_router
+else:
+    from gemini_extractor import make_router as make_extractor_router
+
 
 APP_NAME = "Orderify API"
 APP_VERSION = "3.9.3"
@@ -189,7 +194,8 @@ def get_headers():
     }
 
 
-def etsy_request(method, path, *, params=None, data=None, json_data=None, files=None, authenticated=True):
+def etsy_request(method, path, *, params=None, data=None, json_data=None, files=None, authenticated=True,
+                 allow_redirects=True):
     url = path if path.startswith("http") else f"{API_BASE}{path}"
     headers = get_headers() if authenticated else None
     try:
@@ -202,6 +208,8 @@ def etsy_request(method, path, *, params=None, data=None, json_data=None, files=
         }
         if json_data is not None:
             request_kwargs["json"] = json_data
+        if not allow_redirects:
+            request_kwargs["allow_redirects"] = False
         response = ETSY_SESSION.request(method, url, **request_kwargs)
     except requests.RequestException as exc:
         raise HTTPException(502, f"Etsy est momentanément inaccessible: {exc}") from exc
@@ -2745,6 +2753,14 @@ def get_listing_price_catalog():
 @app.post("/listing-prices/{listing_id}/restore", tags=["pricing"], dependencies=PROTECTED)
 def restore_listing_prices(listing_id: int, backup_payload: dict = Body(...)):
     return restore_listing_inventory(listing_id, backup_payload)
+
+
+app.include_router(make_extractor_router(
+    etsy_request=lambda *args, **kwargs: etsy_request(*args, allow_redirects=False, **kwargs),
+    shop_id=lambda: get_shop_id_for_user(),
+    api_key=lambda: os.getenv("ORDERIFY_EXTRACTOR_API_KEY", "").strip() or API_KEY,
+    invalidate_inventory=lambda listing_id: _INVENTORY_CACHE.pop(listing_id, None),
+))
 
 
 @app.post("/listing-publish/{listing_id}/preview", tags=["listings"], dependencies=PROTECTED)

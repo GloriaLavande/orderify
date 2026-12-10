@@ -1,0 +1,28 @@
+Extract and reconstruct ONLY the original flat artwork from the image.
+
+Ignore the product, background, shadows, perspective, and environment.
+
+The output must be a clean, flat standalone design.
+
+The output image MUST be vertical (portrait orientation), not square.
+Use an aspect ratio similar to a Kindle case (around 2:3).
+
+The artwork must fill the entire frame edge-to-edge:
+NO white borders, NO margins, NO padding.
+
+If the design is fully visible:
+→ crop tightly to the edges.
+
+If the format does not match the required vertical ratio:
+→ extend the artwork naturally to fit the vertical frame.
+
+Do NOT place the artwork inside a square canvas.
+
+Preserve the exact style, colors, and composition.
+Do not redesign or invent elements.
+
+Flat, sharp, high-resolution, print-ready.
+
+Dont make a white border
+
+ONLY the artwork filling a full vertical rectangle.
