@@ -259,6 +259,41 @@ class ExtractorTests(unittest.TestCase):
         self.assertGreater(red5, green5)  # cream/yellow topo
         self.assertGreater(green6, red6)  # teal floral
 
+    def test_pink_badge_grid_finds_the_nine_star_reference_crops(self):
+        import tempfile
+        path = Path(tempfile.gettempdir()) / "codex-clipboard-35682a34-f68c-4508-965f-77c52f09242c.png"
+        if not path.is_file():
+            self.skipTest("Planche étoilée non présente sur ce poste")
+        photo = (path.read_bytes(), "image/png")
+        choices = extractor.grid_board_choices(photo)
+        self.assertIsNotNone(choices)
+        crops = extractor.chart_crops(photo, choices)
+        self.assertEqual(list(crops), list(range(1, 10)))
+        with Image.open(io.BytesIO(crops[3][0])) as three:
+            red, green, blue = three.resize((1, 1)).getpixel((0, 0))
+        self.assertGreater(red, blue)
+        self.assertGreater(red, green)
+
+    def test_numbered_grid_is_still_visually_verified_and_has_same_photo_fallback(self):
+        self.configure_board()
+        original_download = self.download.side_effect
+        original_check = self.check.side_effect
+        chart = original_download("chart")
+        self.download.side_effect = lambda url: chart if url == "second" else original_download(url)
+        photos_checked = []
+        def verify(stage, photo, *others, **kwargs):
+            if stage == "mapping":
+                photos_checked.append(photo)
+                return len(photos_checked) > 1
+            return original_check(stage, photo, *others, **kwargs)
+        self.check.side_effect = verify
+        choices = original_check("board", chart)
+        with patch.object(extractor, "grid_board_choices", return_value=choices):
+            job = self.job()
+        self.assertEqual(job["state"], "ready")
+        self.assertEqual(photos_checked, [chart, chart])
+        self.assertEqual([call.args[0] for call in self.download.call_args_list], ["first", "second"])
+
     def test_existing_or_partial_sku_never_calls_openai(self):
         self.inventory["products"][1]["sku"] = "Already there"
         self.assertEqual(self.job()["state"], "blocked")

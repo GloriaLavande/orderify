@@ -61,7 +61,8 @@ CHECKER_INSTRUCTIONS = {
     "mapping": (
         "Image 1 is the original numbered chart. For every subsequent cropped image, "
         "check against the explicitly listed number in its preceding text. Accept only if "
-        "every crop shows the artwork of exactly that numbered choice, matches the chart, "
+        "image 1 is a selection of visibly numbered artwork choices and every crop "
+        "shows the artwork of exactly that numbered choice, matches the chart, "
         "and excludes neighboring choices, badges, text and the mockup background. "
         "Reject ambiguous or mixed crops. Never infer numbers from order alone."
     ),
@@ -330,6 +331,59 @@ def chart_crops(photo, choices):
             image.crop(bounds).save(stream, "PNG")
             crops[number] = (stream.getvalue(), "image/png")
     return crops
+
+
+def grid_board_choices(photo):
+    """Propose crops for the shop's regular 3×3 boards with circular pink badges.
+
+    The badges locate the artwork only; the vision mapping check must still
+    read each actual printed number before any proposed crop can be used.
+    """
+    with Image.open(io.BytesIO(photo[0])) as source:
+        image = ImageOps.exif_transpose(source).convert("RGB")
+        if not 0.90 <= image.width / image.height <= 1.10:
+            return None
+        image.thumbnail((360, 360))
+    w, h = image.size
+    pixels = image.tobytes()
+    mask = bytearray(r >= 140 and r > 1.42 * g and b > 1.13 * g and r > 1.3 * b
+                     for r, g, b in zip(pixels[::3], pixels[1::3], pixels[2::3]))
+    centers = []
+    for y in range(round(h * .18), round(h * .9)):
+        for x in range(w):
+            point = y * w + x
+            if not mask[point]:
+                continue
+            mask[point] = 0
+            queue, left, right, top, bottom = [(x, y)], x, x, y, y
+            count = 0
+            while queue:
+                a, b = queue.pop()
+                count += 1
+                left, right, top, bottom = min(left, a), max(right, a), min(top, b), max(bottom, b)
+                for i, j in ((a - 1, b), (a + 1, b), (a, b - 1), (a, b + 1)):
+                    if 0 <= i < w and 0 <= j < h and mask[j * w + i]:
+                        mask[j * w + i] = 0
+                        queue.append((i, j))
+            dx, dy = right - left + 1, bottom - top + 1
+            if (.025 * w <= dx <= .065 * w and .025 * h <= dy <= .065 * h
+                    and .78 <= dx / dy <= 1.24 and count >= .55 * dx * dy):
+                centers.append(((left + right) / (2 * w), (top + bottom) / (2 * h)))
+
+    # Each badge sits just beyond the upper-left edge of its case.
+    anchors = [[(x, y) for x, y in centers if abs(x - cx) < .053 and abs(y - cy) < .065]
+               for cy in (.254, .515, .764) for cx in (.133, .406, .678)]
+    if any(len(group) != 1 for group in anchors):
+        return None
+    centers = [group[0] for group in anchors]
+    dxs = [centers[i + 1][0] - centers[i][0] for i in (0, 1, 3, 4, 6, 7)]
+    dys = [centers[i + 3][1] - centers[i][1] for i in range(6)]
+    if not (all(.23 <= dx <= .30 for dx in dxs) and all(.22 <= dy <= .30 for dy in dys)):
+        return None
+    dx, dy = sum(dxs) / len(dxs), sum(dys) / len(dys)
+    return [dict(number=i, left=round((x + .16 * dx) * 1000), right=round((x + .70 * dx) * 1000),
+                 top=round((y + .045 * dy) * 1000), bottom=min(985, round((y + .89 * dy) * 1000)))
+            for i, (x, y) in enumerate(centers, 1)]
 
 
 def numbered_inventory_choices(inventory):
@@ -715,49 +769,80 @@ def make_router(*, etsy_request, shop_id, api_key, invalidate_inventory, app_sec
                     return
                 board, crops = None, None
                 expected_numbers = numbered_inventory_choices(before)
+                diagnostics = []
                 for index, image in enumerate(ranked[1:], 2):
-                    stage = f"board:{index}"
                     finish(job, "checking", f"Recherche de la planche numérotée · photo {index}/{len(ranked)}…")
                     try:
                         candidate = photo_at(image)
                     except (OSError, ValueError, requests.RequestException):
+                        diagnostics.append(f"photo {index} : image inaccessible")
                         continue
-                    meter(stage, None)
-                    choices = check_images("board", candidate, key=openai_key,
-                                           meter=lambda _stage, cost: meter(stage, cost))
-                    if not choices:
+                    if not image.get("listing_image_id"):
+                        diagnostics.append(f"photo {index} : identifiant Etsy absent")
                         continue
+                    # The regular grid gives a repeatable first proposal. If that
+                    # layout is absent or fails, let vision find the actual labels.
                     try:
-                        selected = chart_crops(candidate, choices)
-                    except (KeyError, TypeError, ValueError):
-                        continue
-                    if expected_numbers and expected_numbers != selected.keys():
-                        continue
-                    groups = [list(selected.items())[offset:offset + 5]
-                              for offset in range(0, len(selected), 5)]
-
-                    def check_group(item):
-                        group_index, group = item
-                        stage = f"mapping:{index}:{group_index * 5}"
-                        meter(stage, None)
-                        return check_images("mapping", candidate, *(crop for _, crop in group),
-                                            labels=["Planche numérotée", *(f"Choix n°{num}" for num, _ in group)],
-                                            key=openai_key, meter=lambda _stage, cost: meter(stage, cost))
-
-                    workers = min(image_worker_limit(), len(groups))
-                    if workers > 1:
-                        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="sku-map") as pool:
-                            verified = all(pool.map(check_group, enumerate(groups)))
-                    else:
-                        verified = all(check_group(item) for item in enumerate(groups))
-                    if verified:
-                        if not image.get("listing_image_id"):
+                        grid = grid_board_choices(candidate)
+                    except (OSError, ValueError):
+                        grid = None
+                    reasons = []
+                    for method in ("grille", "vision"):
+                        choices = grid
+                        if method == "vision":
+                            stage = f"board:{index}"
+                            meter(stage, None)
+                            try:
+                                choices = check_images("board", candidate, key=openai_key,
+                                                       meter=lambda _stage, cost: meter(stage, cost))
+                            except ValueError:
+                                reasons.append("réponse IA illisible")
+                                continue
+                        if not choices:
+                            if method == "vision":
+                                reasons.append("planche non reconnue")
                             continue
-                        board = (image["listing_image_id"], digest(candidate[0]))
-                        crops = selected
+                        try:
+                            selected = chart_crops(candidate, choices)
+                        except (KeyError, TypeError, ValueError):
+                            reasons.append("numéros ou découpes ambigus")
+                            continue
+                        if expected_numbers and expected_numbers != selected.keys():
+                            reasons.append("numéros différents des choix Etsy")
+                            continue
+                        groups = [list(selected.items())[offset:offset + 5]
+                                  for offset in range(0, len(selected), 5)]
+
+                        def check_group(item):
+                            group_index, group = item
+                            stage = f"mapping:{index}:{method}:{group_index * 5}"
+                            meter(stage, None)
+                            try:
+                                return check_images("mapping", candidate, *(crop for _, crop in group),
+                                                    labels=["Planche numérotée", *(f"Choix n°{num}" for num, _ in group)],
+                                                    key=openai_key, meter=lambda _stage, cost: meter(stage, cost))
+                            except ValueError:
+                                return False
+
+                        finish(job, "checking", f"Vérification des numéros · photo {index}/{len(ranked)} ({method})…")
+                        workers = min(image_worker_limit(), len(groups))
+                        if workers > 1:
+                            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="sku-map") as pool:
+                                verified = all(pool.map(check_group, enumerate(groups)))
+                        else:
+                            verified = all(check_group(item) for item in enumerate(groups))
+                        if verified:
+                            board = (image["listing_image_id"], digest(candidate[0]))
+                            crops = selected
+                            break
+                        reasons.append("association numéro/découpe non confirmée")
+                    if crops is not None:
                         break
+                    if reasons:
+                        diagnostics.append(f"photo {index} : {', '.join(dict.fromkeys(reasons))}")
                 if crops is None:
-                    finish(job, "blocked", "Aucune planche de motifs numérotés fiable. Fiche inchangée.")
+                    details = f" Détails : {' ; '.join(diagnostics[:3])}." if diagnostics else ""
+                    finish(job, "blocked", f"Aucune planche de motifs numérotés fiable. Fiche inchangée.{details}")
                     return
                 if existing:
                     crops = {number: crop for number, crop in crops.items()

@@ -64,6 +64,11 @@ le même vérificateur. Une série incomplète ne modifie pas Etsy. Si elle peut
 être reprise, les motifs validés restent en mémoire 30 minutes sur le même
 worker ; relancer le même ID reprend uniquement les numéros manquants.
 
+Sur les planches régulières de neuf motifs, le serveur propose des découpes
+à partir des pastilles roses avant de les vérifier visuellement numéro par
+numéro. Si elles échouent, il essaie la localisation par IA sur la même photo.
+Un arrêt de recherche indique le motif du refus pour les premières photos.
+
 Le prompt livré est `gemini_extractor_prompt.txt`. Le remplacer via
 `ORDERIFY_EXTRACTOR_PROMPT` sur Render sans changer le code. Modèles par défaut :
 `gpt-image-2.5-sunburst` et `gpt-5.6-luna`, surchargeables via
