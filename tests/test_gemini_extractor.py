@@ -13,9 +13,11 @@ from PIL import Image
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import gemini_extractor as extractor
 
+check_images = extractor.check_images
+
 
 LISTING = 4636974806
-SKU = "TX" + "A" * 18
+SKU = "BLFL2"
 HEADERS = {"X-Orderify-Key": "test-key"}
 
 
@@ -38,8 +40,16 @@ class ExtractorTests(unittest.TestCase):
         self.png = photo.getvalue()
         self.first = (b"single reference", "image/png")
         self.download = patch.object(extractor, "download_photo", return_value=self.first).start()
-        self.check = patch.object(extractor, "check_images", return_value=True).start()
-        self.generate = patch.object(extractor, "generate_image", return_value=self.png).start()
+        def checked(stage, *images, meter, **kwargs):
+            meter(stage, "0.001")
+            return True if stage == "eligibility" else (True, ["BLFL2", "FLO"])
+
+        def generated(*args, meter, **kwargs):
+            meter("generation", "0.04")
+            return self.png
+
+        self.check = patch.object(extractor, "check_images", side_effect=checked).start()
+        self.generate = patch.object(extractor, "generate_image", side_effect=generated).start()
         self.cache = Mock()
         self.key = "test-key"
         self.app_secret = None
@@ -93,6 +103,13 @@ class ExtractorTests(unittest.TestCase):
         self.assertEqual(self.calls, [])
         self.generate.assert_not_called()
 
+    def test_short_sku_capability_requires_auth_without_accessing_etsy(self):
+        path = self.base + "/capabilities"
+        self.assertEqual(self.client.get(path).status_code, 401)
+        self.assertTrue(self.client.get(path, headers=HEADERS).json()["short_sku"])
+        self.assertEqual(self.calls, [])
+        self.generate.assert_not_called()
+
     def test_existing_etsy_app_can_sign_preparation_with_mockify_key(self):
         self.key = ""
         self.app_secret = "etsy-application-test-secret"
@@ -118,6 +135,8 @@ class ExtractorTests(unittest.TestCase):
     def test_single_case_acceptance_and_apply_preserve_variables(self):
         job = self.job()
         self.assertEqual(job["state"], "ready")
+        self.assertEqual(job["sku_candidates"], ["BLFL2", "FLO"])
+        self.assertEqual(job["cost_usd"], {"eligibility": "0.001", "generation": "0.04", "similarity": "0.001"})
         self.download.assert_called_once_with("first")
         self.assertEqual([call.args[0] for call in self.check.call_args_list], ["eligibility", "similarity"])
         self.assertEqual(self.apply(job)["outcome"], "applied")
@@ -132,6 +151,7 @@ class ExtractorTests(unittest.TestCase):
         self.assertEqual(len([call for call in self.calls if call[0] == "PUT"]), 1)
 
     def test_multiple_cases_stops_before_generation(self):
+        self.check.side_effect = None
         self.check.return_value = False
         self.assertEqual(self.job()["state"], "blocked")
         self.generate.assert_not_called()
@@ -155,10 +175,34 @@ class ExtractorTests(unittest.TestCase):
         self.assertFalse(any(method == "PUT" for method, _ in self.calls))
 
     def test_checker_rejection_never_returns_png(self):
-        self.check.side_effect = [True, False]
+        self.check.side_effect = [True, (False, [])]
         job = self.job()
         self.assertEqual(job["state"], "blocked")
         self.assertNotIn("png_base64", job)
+
+    def test_cost_uses_reported_text_image_and_cached_token_counts(self):
+        image_usage = {"input_tokens": 1300, "output_tokens": 2000,
+                       "input_tokens_details": {"text_tokens": 300, "image_tokens": 1000}}
+        self.assertEqual(extractor.cost_from_usage("generation", extractor.IMAGE_MODEL, image_usage), "0.0695")
+        luna_usage = {"input_tokens": 2000, "output_tokens": 100,
+                      "input_tokens_details": {"cached_tokens": 1000}}
+        from decimal import Decimal
+        self.assertEqual(Decimal(extractor.cost_from_usage("similarity", extractor.CHECKER_MODEL, luna_usage)),
+                         Decimal("0.00034"))
+        self.assertIsNone(extractor.cost_from_usage("generation", "unknown", image_usage))
+        self.assertIsNone(extractor.cost_from_usage("generation", extractor.IMAGE_MODEL,
+                                                   {**image_usage, "input_tokens_details": {}}))
+
+    def test_similarity_filters_sku_suggestions_without_an_extra_request(self):
+        response = {"status": "completed", "output": [{"type": "message", "content": [
+            {"type": "output_text",
+             "text": '{"accepted":true,"sku_candidates":["BLFL2","BLO","BLFL2","flw","LONGNAME"]}'},
+        ]}]}
+        with patch.object(extractor, "_openai", return_value=response) as openai:
+            accepted, codes = check_images("similarity", self.first, (self.png, "image/png"))
+        self.assertTrue(accepted)
+        self.assertEqual(codes, ["BLFL2", "BLO"])
+        openai.assert_called_once()
 
     def test_definitive_etsy_rejection_requires_readback(self):
         job = self.job()

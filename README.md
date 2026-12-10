@@ -45,8 +45,13 @@ uniquement sur la requête de préparation authentifiée. Ne pas journaliser
 les en-têtes de ces routes ni enregistrer les clés dans Git.
 
 - `POST /gemini-extractor/{id}/prepare` : démarre une préparation sans écriture Etsy.
+- `GET /gemini-extractor/{id}/capabilities` : vérifie la prise en charge des SKU courts sans appel Etsy ni OpenAI.
 - `GET /gemini-extractor/{id}/jobs/{job_id}` : état et, une fois prêt, PNG et inventaire à sauvegarder.
 - `POST /gemini-extractor/{id}/apply` : applique et relit le SKU ; avec `reconcile=true`, relit sans jamais écrire.
+
+Le vérificateur propose les SKU courts sans appel supplémentaire. Le statut
+expose le coût par étape en USD d’après les tokens observés et les tarifs
+publics, ou `null` lorsqu’il manque l’usage ou le tarif.
 
 Le prompt livré est `gemini_extractor_prompt.txt`. Le remplacer via
 `ORDERIFY_EXTRACTOR_PROMPT` sur Render sans changer le code. Modèles par défaut :
