@@ -29,7 +29,7 @@ MAX_DESIGNS = 20
 MAX_BATCH_BYTES = 60 * 1024 * 1024
 FINGERPRINT = re.compile(r"[0-9a-f]{64}")
 SKU = re.compile(r"[A-Z0-9]{3,5}")
-LEGACY_SKU = re.compile(r"TX[A-F0-9]{18}")
+EXISTING_SKU = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 IMAGE_MODEL = "gpt-image-2.5-sunburst"
 CHECKER_MODEL = "gpt-5.6-luna"
 CHECKER_INSTRUCTIONS = {
@@ -375,6 +375,16 @@ def target_inventory(before, sku):
     return result
 
 
+def safe_existing_sku(sku):
+    return bool(EXISTING_SKU.fullmatch(sku) and not re.fullmatch(
+        r"CON|PRN|AUX|NUL|(?:COM|LPT)[0-9]", sku, re.IGNORECASE,
+    ))
+
+
+def texture_key(sku):
+    return re.sub(r"[^A-Z0-9]", "", sku.upper())
+
+
 class ApplyRequest(BaseModel):
     job_id: str
     sku: str
@@ -447,8 +457,8 @@ def make_router(*, etsy_request, shop_id, api_key, invalidate_inventory, app_sec
         before = inventory_payload(inventory)
         skus = {product["sku"] for product in before["products"]}
         existing = next(iter(skus)) if len(skus) == 1 else None
-        if existing is None or (existing and not re.fullmatch(r"[A-Z0-9]{2,4}[A-Z]", existing)):
-            raise ValueError("Cette fiche possède déjà un SKU (même partiel) incompatible avec une série.")
+        if existing is None or (existing and not safe_existing_sku(existing)):
+            raise ValueError("Cette fiche possède des SKU différents, partiels ou incompatibles avec un nom de fichier.")
         images = read(f"/listings/{listing_id}/images").get("results") or []
         ranked = sorted(images, key=lambda item: int(item["rank"]))
         if (not ranked or not ranked[0].get("listing_image_id")
@@ -493,6 +503,9 @@ def make_router(*, etsy_request, shop_id, api_key, invalidate_inventory, app_sec
             meter("eligibility", None)
             decision = check_images("eligibility", photo, key=openai_key, meter=meter)
             if decision == "multiple":
+                if existing and not re.fullmatch(r"[A-Z0-9]{2,4}[A-Z]", existing):
+                    finish(job, "blocked", "SKU de base non compatible avec la série.")
+                    return
                 board, crops = None, None
                 expected_numbers = numbered_inventory_choices(before)
                 for index, image in enumerate(ranked[1:], 2):
@@ -566,8 +579,8 @@ def make_router(*, etsy_request, shop_id, api_key, invalidate_inventory, app_sec
             if decision is not True:
                 finish(job, "blocked", "La première photo ne montre pas une seule coque exploitable.")
                 return
-            if existing:
-                finish(job, "blocked", "Cette fiche possède déjà un SKU.")
+            if existing and texture_key(existing) in existing_textures:
+                finish(job, "blocked", f"La texture de {existing} existe déjà. Aucun PNG généré.")
                 return
             finish(job, "generating", "Extraction du motif…")
             meter("generation", None)
@@ -580,7 +593,8 @@ def make_router(*, etsy_request, shop_id, api_key, invalidate_inventory, app_sec
                 finish(job, "blocked", "Le motif généré n’a pas passé la vérification.")
                 return
             finish(job, "ready", "Texture validée.", png=png, texture_sha256=digest(png), sku_candidates=candidates,
-                   before=before, inventory_sha256=inventory_hash(before), context_sha=context_sha)
+                   before=before, inventory_sha256=inventory_hash(before), context_sha=context_sha,
+                   existing_sku=existing)
         except OpenAIError as exc:
             finish(job, "failed", f"OpenAI : HTTP {exc.status}. Aucune écriture Etsy.")
         except Exception:
@@ -594,9 +608,9 @@ def make_router(*, etsy_request, shop_id, api_key, invalidate_inventory, app_sec
         if include_texture and job["state"] == "ready":
             result.update(inventory=job["before"], inventory_sha256=job["inventory_sha256"],
                           texture_sha256=job["texture_sha256"],
-                          sku_candidates=job["sku_candidates"])
+                          sku_candidates=job["sku_candidates"], existing_sku=job["existing_sku"])
             if "manifest" in job:
-                result.update(texture_manifest=job["manifest"], existing_sku=job["existing_sku"])
+                result["texture_manifest"] = job["manifest"]
             else:
                 result["png_base64"] = base64.b64encode(job["png"]).decode("ascii")
         return result
@@ -607,7 +621,8 @@ def make_router(*, etsy_request, shop_id, api_key, invalidate_inventory, app_sec
     @router.get("/{listing_id}/capabilities", dependencies=auth)
     def capabilities(listing_id: int, response: Response):
         response.headers["Cache-Control"] = "no-store"
-        return {"short_sku": True, "usage_cost": True, "numbered_designs": True, "skip_existing_textures": True}
+        return {"short_sku": True, "usage_cost": True, "numbered_designs": True,
+                "skip_existing_textures": True, "reuse_single_sku": True}
 
     @router.post("/{listing_id}/prepare", dependencies=auth, status_code=202)
     def start(listing_id: int, response: Response, options: PrepareRequest = None,
@@ -622,7 +637,7 @@ def make_router(*, etsy_request, shop_id, api_key, invalidate_inventory, app_sec
             raise HTTPException(422, "Clé OpenAI invalide")
         existing_textures = options.existing_textures if options else []
         if len(existing_textures) > 10_000 or any(
-                not re.fullmatch(r"[A-Z0-9]{4,7}", name) for name in existing_textures):
+                not re.fullmatch(r"[A-Z0-9]{1,64}", name) for name in existing_textures):
             raise HTTPException(422, "Index de textures invalide")
         with lock:
             for job_id, job in list(jobs.items()):
@@ -679,8 +694,7 @@ def make_router(*, etsy_request, shop_id, api_key, invalidate_inventory, app_sec
     @router.post("/{listing_id}/apply", dependencies=auth)
     def apply(listing_id: int, payload: ApplyRequest, response: Response):
         response.headers["Cache-Control"] = "no-store"
-        if (listing_id <= 0 or not (SKU.fullmatch(payload.sku) or
-                (payload.reconcile and LEGACY_SKU.fullmatch(payload.sku)))
+        if (listing_id <= 0 or not safe_existing_sku(payload.sku)
                 or not re.fullmatch(r"[a-f0-9]{32}", payload.job_id)
                 or not FINGERPRINT.fullmatch(payload.inventory_sha256)
                 or not FINGERPRINT.fullmatch(payload.texture_sha256)
@@ -695,8 +709,11 @@ def make_router(*, etsy_request, shop_id, api_key, invalidate_inventory, app_sec
             if job is not None and job.get("sku") not in (None, payload.sku):
                 raise HTTPException(409, "SKU différent de celui de l’opération")
             if job is not None:
-                if "manifest" in job and (not payload.sku[-1].isalpha()
-                        or (job.get("existing_sku") and job["existing_sku"] != payload.sku)):
+                if job.get("existing_sku") and job["existing_sku"] != payload.sku:
+                    raise HTTPException(422, "Le SKU existant ne peut pas être remplacé")
+                if not payload.reconcile and not job.get("existing_sku") and not SKU.fullmatch(payload.sku):
+                    raise HTTPException(422, "Un nouveau SKU doit faire 3 à 5 caractères")
+                if "manifest" in job and not payload.sku[-1].isalpha():
                     raise HTTPException(422, "Le SKU de base de la série doit se terminer par une lettre")
                 expected = inventory_hash(target_inventory(job["before"], payload.sku))
                 if expected != payload.expected_after_sha256:

@@ -48,7 +48,7 @@ les en-têtes de ces routes ni enregistrer les clés dans Git.
 - `GET /gemini-extractor/{id}/capabilities` : vérifie la prise en charge des SKU courts et planches numérotées sans appel Etsy ni OpenAI.
 - `GET /gemini-extractor/{id}/jobs/{job_id}` : état et, une fois prêt, PNG ou manifeste de la série et inventaire.
 - `GET /gemini-extractor/{id}/jobs/{job_id}/textures/{number}` : récupère un motif vérifié d’une série.
-- `POST /gemini-extractor/{id}/apply` : applique et relit le SKU ; avec `reconcile=true`, relit sans jamais écrire.
+- `POST /gemini-extractor/{id}/apply` : applique puis relit un nouveau SKU. Si un SKU commun existe déjà, ou avec `reconcile=true`, ne fait qu’une vérification Etsy.
 
 Le vérificateur propose les SKU courts sans appel supplémentaire. Le statut
 expose le coût par étape en USD d’après les tokens observés et les tarifs

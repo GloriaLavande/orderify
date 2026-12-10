@@ -262,6 +262,33 @@ class ExtractorTests(unittest.TestCase):
         self.download.assert_not_called()
         self.check.assert_not_called()
 
+    def test_single_missing_png_keeps_existing_sku_and_inventory(self):
+        sku = "Book-7"
+        for product in self.inventory["products"]:
+            product["sku"] = sku
+        initial = copy.deepcopy(self.inventory)
+        job = self.job(json={"existing_textures": ["OTHER"]})
+        self.assertEqual(job["state"], "ready")
+        self.assertEqual(job["existing_sku"], sku)
+        self.generate.assert_called_once()
+        other = self.client.post(self.base + "/apply", headers=HEADERS, json={
+            "job_id": job["job_id"], "sku": "OTHER", "inventory_sha256": job["inventory_sha256"],
+            "texture_sha256": job["texture_sha256"], "expected_after_sha256": job["inventory_sha256"],
+        })
+        self.assertEqual(other.status_code, 422)
+        self.assertEqual(self.apply(job, sku=sku)["outcome"], "applied")
+        self.assertEqual(self.inventory, initial)
+        self.assertFalse(any(method == "PUT" for method, _ in self.calls))
+        self.cache.assert_not_called()
+
+    def test_single_existing_png_is_not_generated_again(self):
+        for product in self.inventory["products"]:
+            product["sku"] = "Book-7"
+        job = self.job(json={"existing_textures": ["BOOK7"]})
+        self.assertEqual(job["state"], "blocked")
+        self.assertIn("existe déjà", job["message"])
+        self.generate.assert_not_called()
+
     def test_changed_photo_or_inventory_blocks_before_write(self):
         for change in ("photo", "inventory"):
             with self.subTest(change=change):
