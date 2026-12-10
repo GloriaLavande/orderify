@@ -35,14 +35,14 @@ Les routes historiques restent disponibles. `/test-orders`, `/debug-env` et `/re
 - `POST /listing-publish/{id}/apply` exige l'empreinte fraîche de l'aperçu, la confirmation `PUBLISH` et les fichiers correspondants.
 - L'activation du listing reste la dernière opération, après vérification du SEO et de l'ordre des images. Une erreur antérieure déclenche une restauration de l'inventaire, du SEO et des images ajoutées.
 
-## Gemini Extractor
+## SKU Generator
 
-Déployer le backend avec un seul worker UVicorn. Dans les variables Render,
-ajouter `OPENAI_API_KEY` depuis la configuration privée de Mockify et
-`ORDERIFY_EXTRACTOR_API_KEY` (même secret que dans le TUI). Si une
-`ORDERIFY_API_KEY` est déjà partagée, elle peut servir à la place.
-La clé dédiée évite de changer l’authentification des autres outils.
-Ne pas enregistrer de clé en Git, dans le prompt ou dans un rapport.
+Déployer le backend avec un seul worker UVicorn. Le client peut signer les
+requêtes à l’aide du secret Etsy déjà partagé avec Render ; il ne l’envoie
+jamais. Une clé Orderify dédiée préexistante reste compatible. Render utilise
+son `OPENAI_API_KEY` si configurée ; sinon le client fournit la clé de Mockify
+uniquement sur la requête de préparation authentifiée. Ne pas journaliser
+les en-têtes de ces routes ni enregistrer les clés dans Git.
 
 - `POST /gemini-extractor/{id}/prepare` : démarre une préparation sans écriture Etsy.
 - `GET /gemini-extractor/{id}/jobs/{job_id}` : état et, une fois prêt, PNG et inventaire à sauvegarder.

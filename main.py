@@ -2760,6 +2760,7 @@ app.include_router(make_extractor_router(
     shop_id=lambda: get_shop_id_for_user(),
     api_key=lambda: os.getenv("ORDERIFY_EXTRACTOR_API_KEY", "").strip() or API_KEY,
     invalidate_inventory=lambda listing_id: _INVENTORY_CACHE.pop(listing_id, None),
+    app_secret=lambda: CLIENT_SECRET,
 ))
 
 

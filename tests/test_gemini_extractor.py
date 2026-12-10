@@ -42,6 +42,7 @@ class ExtractorTests(unittest.TestCase):
         self.generate = patch.object(extractor, "generate_image", return_value=self.png).start()
         self.cache = Mock()
         self.key = "test-key"
+        self.app_secret = None
         self.client = TestClient(self.app())
         self.base = f"/gemini-extractor/{LISTING}"
 
@@ -49,7 +50,7 @@ class ExtractorTests(unittest.TestCase):
         app = FastAPI()
         app.include_router(extractor.make_router(
             etsy_request=lambda *args, **kwargs: self.etsy(*args, **kwargs),
-            shop_id=lambda: 4, api_key=lambda: self.key,
+            shop_id=lambda: 4, api_key=lambda: self.key, app_secret=lambda: self.app_secret,
             invalidate_inventory=self.cache,
         ))
         return app
@@ -91,6 +92,28 @@ class ExtractorTests(unittest.TestCase):
         self.assertEqual(self.client.post(self.base + "/prepare", headers=HEADERS).status_code, 503)
         self.assertEqual(self.calls, [])
         self.generate.assert_not_called()
+
+    def test_existing_etsy_app_can_sign_preparation_with_mockify_key(self):
+        self.key = ""
+        self.app_secret = "etsy-application-test-secret"
+        path = self.base + "/prepare"
+        timestamp = str(int(time.time()))
+        nonce = "b" * 32
+        provided = "mockify-test-key"
+        signature = extractor.request_signature(
+            self.app_secret, timestamp, nonce, "POST", path, b"", provided,
+        )
+        headers = {"X-Orderify-Timestamp": timestamp, "X-Orderify-Nonce": nonce,
+                   "X-Orderify-Signature": signature, "X-Orderify-OpenAI-Key": provided}
+        with patch.dict("os.environ", {"OPENAI_API_KEY": ""}):
+            self.assertEqual(self.client.post(path, headers={**headers, "X-Orderify-OpenAI-Key": "changed"}).status_code, 401)
+            self.assertEqual(self.client.post(path, headers=headers).status_code, 202)
+            self.assertEqual(self.client.post(path, headers=headers).status_code, 401)
+            for _ in range(50):
+                if self.generate.called:
+                    break
+                time.sleep(.01)
+            self.assertEqual(self.generate.call_args.kwargs["key"], provided)
 
     def test_single_case_acceptance_and_apply_preserve_variables(self):
         job = self.job()

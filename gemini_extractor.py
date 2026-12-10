@@ -3,6 +3,7 @@
 import base64
 import copy
 import hashlib
+import hmac
 import io
 import json
 import os
@@ -15,7 +16,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import requests
-from fastapi import APIRouter, Depends, Header, HTTPException, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from PIL import Image
 from pydantic import BaseModel
 
@@ -92,8 +93,20 @@ def download_photo(url):
     return blob, inspect_image(blob)
 
 
-def _openai(path, **kwargs):
-    key = os.getenv("OPENAI_API_KEY", "").strip()
+def request_signature(secret, timestamp, nonce, method, path, body, openai_key):
+    message = "\n".join((timestamp, nonce, method, path, digest(body),
+                         digest(openai_key.encode("utf-8")))).encode("utf-8")
+    return hmac.new(secret.encode("utf-8"), message, hashlib.sha256).hexdigest()
+
+
+class OpenAIError(RuntimeError):
+    def __init__(self, status):
+        self.status = status
+        super().__init__(f"OpenAI : HTTP {status}")
+
+
+def _openai(path, *, key=None, **kwargs):
+    key = key or os.getenv("OPENAI_API_KEY", "").strip()
     if not key:
         raise RuntimeError("OpenAI n’est pas configuré sur Render")
     with requests.Session() as session:
@@ -104,17 +117,17 @@ def _openai(path, **kwargs):
             timeout=(10, 170), allow_redirects=False, **kwargs,
         )
         if response.status_code != 200:
-            raise RuntimeError(f"OpenAI : erreur HTTP {response.status_code}")
+            raise OpenAIError(response.status_code)
         return response.json()
 
 
-def check_images(stage, *images):
+def check_images(stage, *images, key=None):
     content = [{"type": "input_text", "text": CHECKER_INSTRUCTIONS[stage]}]
     for blob, mime in images:
         encoded = base64.b64encode(blob).decode("ascii")
         content.append({"type": "input_image", "image_url": f"data:{mime};base64,{encoded}",
                         "detail": "high"})
-    data = _openai("responses", json={
+    data = _openai("responses", key=key, json={
         "model": os.getenv("ORDERIFY_EXTRACTOR_CHECKER_MODEL") or "gpt-5.6-luna",
         "store": False,
         "reasoning": {"effort": "low"},
@@ -136,10 +149,10 @@ def check_images(stage, *images):
     return answer["accepted"]
 
 
-def generate_image(photo, prompt):
+def generate_image(photo, prompt, *, key=None):
     blob, mime = photo
     extension = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp"}[mime]
-    data = _openai("images/edits", data={
+    data = _openai("images/edits", key=key, data={
         "model": os.getenv("ORDERIFY_EXTRACTOR_IMAGE_MODEL") or "gpt-image-2.5-sunburst",
         "prompt": prompt, "size": "1024x1536", "quality": "medium", "n": "1",
         "output_format": "png", "background": "opaque",
@@ -231,17 +244,37 @@ class ApplyRequest(BaseModel):
     reconcile: bool = False
 
 
-def make_router(*, etsy_request, shop_id, api_key, invalidate_inventory):
+def make_router(*, etsy_request, shop_id, api_key, invalidate_inventory, app_secret=lambda: None):
     router = APIRouter(prefix="/gemini-extractor", tags=["texture-extractor"])
     jobs = {}
+    seen_signatures = {}
     lock = threading.RLock()
 
-    def authorize(header: str = Header(default="", alias="X-Orderify-Key")):
+    async def authorize(request: Request, header: str = Header(default="", alias="X-Orderify-Key"),
+                        timestamp: str = Header(default="", alias="X-Orderify-Timestamp"),
+                        nonce: str = Header(default="", alias="X-Orderify-Nonce"),
+                        signature: str = Header(default="", alias="X-Orderify-Signature"),
+                        openai_key: str = Header(default="", alias="X-Orderify-OpenAI-Key")):
         key = api_key()
-        if not key:
-            raise HTTPException(503, "Configurer la clé Gemini Extractor sur Render")
-        if not secrets.compare_digest(header.encode("utf-8"), key.encode("utf-8")):
-            raise HTTPException(401, "Clé Orderify absente ou invalide")
+        if key and secrets.compare_digest(header.encode("utf-8"), key.encode("utf-8")):
+            return
+        secret = app_secret()
+        if (secret and re.fullmatch(r"[0-9]{10}", timestamp)
+                and re.fullmatch(r"[0-9a-f]{32}", nonce) and FINGERPRINT.fullmatch(signature)):
+            now = time.time()
+            if abs(now - int(timestamp)) <= 90 and secrets.compare_digest(
+                signature, request_signature(secret, timestamp, nonce, request.method, request.url.path,
+                                             await request.body(), openai_key),
+            ):
+                with lock:
+                    for expired in [item for item, until in seen_signatures.items() if until < now]:
+                        del seen_signatures[expired]
+                    if nonce not in seen_signatures:
+                        seen_signatures[nonce] = int(timestamp) + 90
+                        return
+        if not key and not secret:
+            raise HTTPException(503, "Authentification SKU Generator indisponible sur Render")
+        raise HTTPException(401, "Authentification SKU Generator invalide")
 
     def read(path, **kwargs):
         response, data = etsy_request("GET", path, **kwargs)
@@ -282,7 +315,7 @@ def make_router(*, etsy_request, shop_id, api_key, invalidate_inventory):
         with lock:
             job.update(state=state, message=message, touched=time.monotonic(), **data)
 
-    def prepare(job):
+    def prepare(job, openai_key):
         try:
             before, photo, context_sha, _ = context(job["listing_id"])
         except ValueError as exc:
@@ -300,17 +333,19 @@ def make_router(*, etsy_request, shop_id, api_key, invalidate_inventory):
             if not prompt.strip() or len(prompt) > 32_000:
                 raise ValueError("Prompt invalide")
             finish(job, "checking", "Vérification de la première photo…")
-            if not check_images("eligibility", photo):
+            if not check_images("eligibility", photo, key=openai_key):
                 finish(job, "blocked", "La première photo ne montre pas une seule coque exploitable.")
                 return
             finish(job, "generating", "Extraction du motif…")
-            png = generate_image(photo, prompt)
+            png = generate_image(photo, prompt, key=openai_key)
             finish(job, "validating", "Comparaison du PNG au motif d’origine…")
-            if not check_images("similarity", photo, (png, "image/png")):
+            if not check_images("similarity", photo, (png, "image/png"), key=openai_key):
                 finish(job, "blocked", "Le motif généré n’a pas passé la vérification.")
                 return
             finish(job, "ready", "Texture validée.", png=png, texture_sha256=digest(png),
                    before=before, inventory_sha256=inventory_hash(before), context_sha=context_sha)
+        except OpenAIError as exc:
+            finish(job, "failed", f"OpenAI : HTTP {exc.status}. Aucune écriture Etsy.")
         except Exception:
             finish(job, "failed", "Extraction ou vérification indisponible. Aucune écriture Etsy.")
 
@@ -327,12 +362,16 @@ def make_router(*, etsy_request, shop_id, api_key, invalidate_inventory):
     busy = {"queued", "checking", "generating", "validating", "applying"}
 
     @router.post("/{listing_id}/prepare", dependencies=auth, status_code=202)
-    def start(listing_id: int, response: Response):
+    def start(listing_id: int, response: Response,
+              supplied_key: str = Header(default="", alias="X-Orderify-OpenAI-Key")):
         response.headers["Cache-Control"] = "no-store"
         if listing_id <= 0:
             raise HTTPException(422, "Identifiant Etsy invalide")
-        if not os.getenv("OPENAI_API_KEY", "").strip():
-            raise HTTPException(503, "Configurer OPENAI_API_KEY sur Render")
+        openai_key = os.getenv("OPENAI_API_KEY", "").strip() or supplied_key
+        if not openai_key:
+            raise HTTPException(503, "Clé OpenAI introuvable")
+        if not re.fullmatch(r"[\x21-\x7e]{8,512}", openai_key):
+            raise HTTPException(422, "Clé OpenAI invalide")
         with lock:
             for job_id, job in list(jobs.items()):
                 if job["state"] not in busy and time.monotonic() - job["touched"] > TTL:
@@ -352,7 +391,7 @@ def make_router(*, etsy_request, shop_id, api_key, invalidate_inventory):
             job = {"job_id": job_id, "listing_id": listing_id, "state": "queued",
                    "message": "Lecture de la fiche…", "touched": time.monotonic()}
             jobs[job_id] = job
-            threading.Thread(target=prepare, args=(job,), daemon=True).start()
+            threading.Thread(target=prepare, args=(job, openai_key), daemon=True).start()
             return public(job)
 
     @router.get("/{listing_id}/jobs/{job_id}", dependencies=auth)
