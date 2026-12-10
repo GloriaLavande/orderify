@@ -11,6 +11,8 @@ import re
 import secrets
 import threading
 import time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import contextmanager
 from decimal import Decimal
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -27,6 +29,10 @@ TTL = 30 * 60
 MAX_JOBS = 8
 MAX_DESIGNS = 20
 MAX_BATCH_BYTES = 60 * 1024 * 1024
+DEFAULT_IMAGE_WORKERS = 9
+_OPENAI_LOCAL = threading.local()
+_RATE_LIMIT_LOCK = threading.Lock()
+_RATE_LIMIT_UNTIL = 0.0
 FINGERPRINT = re.compile(r"[0-9a-f]{64}")
 SKU = re.compile(r"[A-Z0-9]{3,5}")
 EXISTING_SKU = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
@@ -138,20 +144,58 @@ class OpenAIError(RuntimeError):
         super().__init__(f"OpenAI : HTTP {status}")
 
 
+class PatternRejected(ValueError):
+    pass
+
+
+@contextmanager
+def openai_connection():
+    """Reuse TLS connections within a worker, never share a Session across threads."""
+    if getattr(_OPENAI_LOCAL, "session", None) is not None:
+        yield _OPENAI_LOCAL.session
+        return
+    with requests.Session() as session:
+        session.trust_env = False
+        _OPENAI_LOCAL.session = session
+        try:
+            yield session
+        finally:
+            del _OPENAI_LOCAL.session
+
+
 def _openai(path, *, key=None, **kwargs):
+    global _RATE_LIMIT_UNTIL
     key = key or os.getenv("OPENAI_API_KEY", "").strip()
     if not key:
         raise RuntimeError("OpenAI n’est pas configuré sur Render")
-    with requests.Session() as session:
-        session.trust_env = False
-        response = session.post(
-            "https://api.openai.com/v1/" + path,
-            headers={"Authorization": "Bearer " + key},
-            timeout=(10, 170), allow_redirects=False, **kwargs,
-        )
-        if response.status_code != 200:
-            raise OpenAIError(response.status_code)
-        return response.json()
+    with openai_connection() as session:
+        for attempt in range(3):
+            with _RATE_LIMIT_LOCK:
+                delay = _RATE_LIMIT_UNTIL - time.monotonic()
+            if delay > 0:
+                time.sleep(delay + secrets.randbelow(350) / 1000)
+            response = session.post(
+                "https://api.openai.com/v1/" + path,
+                headers={"Authorization": "Bearer " + key},
+                timeout=(10, 170), allow_redirects=False, **kwargs,
+            )
+            if response.status_code == 200:
+                return response.json()
+            # Only retry a confirmed rate-limit refusal: a timeout or 5xx may
+            # conceal an already billed generation. Never retry quota exhaustion.
+            if response.status_code != 429 or attempt == 2:
+                raise OpenAIError(response.status_code)
+            try:
+                error = response.json().get("error") or {}
+                if error.get("code") != "rate_limit_exceeded":
+                    raise OpenAIError(429)
+                retry_after = float(response.headers.get("Retry-After") or 2 ** (attempt + 1))
+                if not 0 <= retry_after <= 65:
+                    raise OpenAIError(429)
+            except (ValueError, TypeError, AttributeError):
+                raise OpenAIError(429) from None
+            with _RATE_LIMIT_LOCK:
+                _RATE_LIMIT_UNTIL = max(_RATE_LIMIT_UNTIL, time.monotonic() + max(1, retry_after))
 
 
 def cost_from_usage(stage, model, usage):
@@ -297,6 +341,79 @@ def generate_image(photo, prompt, *, key=None, meter=None):
     result = base64.b64decode(data["data"][0]["b64_json"], validate=True)
     inspect_image(result, generated=True)
     return result
+
+
+def image_worker_limit():
+    try:
+        configured = int(os.getenv("ORDERIFY_SKU_IMAGE_WORKERS", DEFAULT_IMAGE_WORKERS))
+    except ValueError:
+        configured = DEFAULT_IMAGE_WORKERS
+    return max(1, min(configured, DEFAULT_IMAGE_WORKERS))
+
+
+def build_numbered_textures(crops, prompt, *, key, meter, progress, workers):
+    """A bounded pipeline: each worker generates then validates one numbered motif."""
+    prompt += ("\nThe reference is only this numbered choice. Preserve its specific motif; "
+               "do not add a number or a label.")
+    cancelled = threading.Event()
+
+    def build(number, crop):
+        if cancelled.is_set():
+            return None
+        stage = f"generation:{number}"
+        try:
+            with openai_connection():
+                meter(stage, None)
+                png = generate_image(crop, prompt, key=key, meter=lambda _, cost: meter(stage, cost))
+                if cancelled.is_set():
+                    return None
+                stage = f"similarity:{number}"
+                meter(stage, None)
+                accepted, proposals = check_images("similarity", crop, (png, "image/png"),
+                                                   key=key, meter=lambda _, cost: meter(stage, cost))
+                if not accepted:
+                    raise PatternRejected(f"Le motif n°{number} n’a pas passé la vérification. Fiche inchangée.")
+                return png, digest(png), proposals
+        except Exception:
+            cancelled.set()
+            raise
+
+    workers = min(workers, len(crops))
+    textures, total_size = {}, 0
+    work = iter(sorted(crops.items()))
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="sku-image") as pool:
+        pending = {}
+
+        def enqueue():
+            for number, crop in work:
+                pending[pool.submit(build, number, crop)] = number
+                break
+
+        try:
+            for _ in range(workers):
+                enqueue()
+            progress(0, len(crops), workers)
+            while pending:
+                done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                for future in sorted(done, key=pending.__getitem__):
+                    number = pending.pop(future)
+                    result = future.result()
+                    if result is None:
+                        continue
+                    total_size += len(result[0])
+                    if total_size > MAX_BATCH_BYTES:
+                        raise ValueError("Série trop volumineuse")
+                    textures[number] = result
+                progress(len(textures), len(crops), workers)
+                if not cancelled.is_set():
+                    for _ in done:
+                        enqueue()
+        except BaseException:
+            cancelled.set()
+            for future in pending:
+                future.cancel()
+            raise
+    return dict(sorted(textures.items()))
 
 
 INVENTORY_FIELDS = ("price_on_property", "quantity_on_property",
@@ -475,6 +592,10 @@ def make_router(*, etsy_request, shop_id, api_key, invalidate_inventory, app_sec
             job.update(state=state, message=message, touched=time.monotonic(), **data)
 
     def prepare(job, openai_key, existing_textures):
+        with openai_connection():
+            prepare_listing(job, openai_key, existing_textures)
+
+    def prepare_listing(job, openai_key, existing_textures):
         def meter(stage, cost):
             with lock:
                 job.setdefault("cost_usd", {})[stage] = cost
@@ -526,15 +647,24 @@ def make_router(*, etsy_request, shop_id, api_key, invalidate_inventory, app_sec
                         continue
                     if expected_numbers and expected_numbers != selected.keys():
                         continue
-                    for offset in range(0, len(selected), 5):
-                        group = list(selected.items())[offset:offset + 5]
-                        stage = f"mapping:{index}:{offset}"
+                    groups = [list(selected.items())[offset:offset + 5]
+                              for offset in range(0, len(selected), 5)]
+
+                    def check_group(item):
+                        group_index, group = item
+                        stage = f"mapping:{index}:{group_index * 5}"
                         meter(stage, None)
-                        if not check_images("mapping", candidate, *(crop for _, crop in group),
+                        return check_images("mapping", candidate, *(crop for _, crop in group),
                                             labels=["Planche numérotée", *(f"Choix n°{num}" for num, _ in group)],
-                                            key=openai_key, meter=lambda _stage, cost: meter(stage, cost)):
-                            break
+                                            key=openai_key, meter=lambda _stage, cost: meter(stage, cost))
+
+                    workers = min(image_worker_limit(), len(groups))
+                    if workers > 1:
+                        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="sku-map") as pool:
+                            verified = all(pool.map(check_group, enumerate(groups)))
                     else:
+                        verified = all(check_group(item) for item in enumerate(groups))
+                    if verified:
                         if not image.get("listing_image_id"):
                             continue
                         board = (image["listing_image_id"], digest(candidate[0]))
@@ -549,28 +679,14 @@ def make_router(*, etsy_request, shop_id, api_key, invalidate_inventory, app_sec
                     if not crops:
                         finish(job, "blocked", f"Toutes les textures de {existing} existent déjà.")
                         return
-                textures, candidates, total_size = {}, [], 0
-                for position, (number, crop) in enumerate(crops.items(), 1):
-                    finish(job, "generating", f"Extraction du motif n°{number} · {position}/{len(crops)}…")
-                    stage = f"generation:{number}"
-                    meter(stage, None)
-                    png = generate_image(crop, prompt + "\nThe reference is only this numbered choice. "
-                                         "Preserve its specific motif; do not add a number or a label.",
-                                         key=openai_key, meter=lambda _stage, cost: meter(stage, cost))
-                    total_size += len(png)
-                    if total_size > MAX_BATCH_BYTES:
-                        raise ValueError("Série trop volumineuse")
-                    finish(job, "validating", f"Vérification du motif n°{number} · {position}/{len(crops)}…")
-                    stage = f"similarity:{number}"
-                    meter(stage, None)
-                    accepted, proposals = check_images("similarity", crop, (png, "image/png"),
-                                                       key=openai_key, meter=lambda _stage, cost: meter(stage, cost))
-                    if not accepted:
-                        finish(job, "blocked", f"Le motif n°{number} n’a pas passé la vérification. Fiche inchangée.")
-                        return
-                    candidates.extend(proposals)
-                    textures[number] = png
-                manifest = {str(number): digest(blob) for number, blob in textures.items()}
+                def progress(done, total, workers):
+                    finish(job, "generating", f"Extraction et vérification · {done}/{total} motifs · {workers} en parallèle…")
+
+                results = build_numbered_textures(crops, prompt, key=openai_key, meter=meter,
+                                                  progress=progress, workers=image_worker_limit())
+                textures = {number: result[0] for number, result in results.items()}
+                manifest = {str(number): result[1] for number, result in results.items()}
+                candidates = [candidate for result in results.values() for candidate in result[2]]
                 finish(job, "ready", f"{len(textures)} motifs validés.", textures=textures, manifest=manifest,
                        texture_sha256=fingerprint(manifest), sku_candidates=list(dict.fromkeys(candidates))[:20],
                        before=before, inventory_sha256=inventory_hash(before), context_sha=context_sha,
@@ -595,6 +711,8 @@ def make_router(*, etsy_request, shop_id, api_key, invalidate_inventory, app_sec
             finish(job, "ready", "Texture validée.", png=png, texture_sha256=digest(png), sku_candidates=candidates,
                    before=before, inventory_sha256=inventory_hash(before), context_sha=context_sha,
                    existing_sku=existing)
+        except PatternRejected as exc:
+            finish(job, "blocked", str(exc))
         except OpenAIError as exc:
             finish(job, "failed", f"OpenAI : HTTP {exc.status}. Aucune écriture Etsy.")
         except Exception:
@@ -622,7 +740,8 @@ def make_router(*, etsy_request, shop_id, api_key, invalidate_inventory, app_sec
     def capabilities(listing_id: int, response: Response):
         response.headers["Cache-Control"] = "no-store"
         return {"short_sku": True, "usage_cost": True, "numbered_designs": True,
-                "skip_existing_textures": True, "reuse_single_sku": True}
+                "skip_existing_textures": True, "reuse_single_sku": True,
+                "image_workers": image_worker_limit()}
 
     @router.post("/{listing_id}/prepare", dependencies=auth, status_code=202)
     def start(listing_id: int, response: Response, options: PrepareRequest = None,
@@ -681,7 +800,9 @@ def make_router(*, etsy_request, shop_id, api_key, invalidate_inventory, app_sec
             if (not job or job["listing_id"] != listing_id or job["state"] != "ready"
                     or time.monotonic() - job["touched"] > TTL or number not in job.get("textures", {})):
                 raise HTTPException(404, "Motif de la préparation indisponible")
-            return {"number": number, "png_base64": base64.b64encode(job["textures"][number]).decode("ascii")}
+            blob = job["textures"][number]
+        # Encoding can run concurrently; large PNGs must not hold the job lock.
+        return {"number": number, "png_base64": base64.b64encode(blob).decode("ascii")}
 
     def outcome(job, state, message):
         if job is not None:

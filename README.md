@@ -54,6 +54,11 @@ Le vérificateur propose les SKU courts sans appel supplémentaire. Le statut
 expose le coût par étape en USD d’après les tokens observés et les tarifs
 publics, ou `null` lorsqu’il manque l’usage ou le tarif.
 
+La génération et la vérification des motifs se font en parallèle par défaut.
+`ORDERIFY_SKU_IMAGE_WORKERS` limite le nombre de tâches simultanées (1 à 9,
+9 par défaut). Le backend attend en cas de limite de débit OpenAI confirmée ;
+il ne rejoue pas une génération après une erreur réseau ou un quota épuisé.
+
 Le prompt livré est `gemini_extractor_prompt.txt`. Le remplacer via
 `ORDERIFY_EXTRACTOR_PROMPT` sur Render sans changer le code. Modèles par défaut :
 `gpt-image-2.5-sunburst` et `gpt-5.6-luna`, surchargeables via

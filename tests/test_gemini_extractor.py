@@ -1,6 +1,7 @@
 import copy
 import io
 import sys
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -198,9 +199,11 @@ class ExtractorTests(unittest.TestCase):
         self.assertEqual(list(job["texture_manifest"]), ["1", "2"])
         self.assertNotIn("png_base64", job)
         self.assertEqual([call.args[0] for call in self.download.call_args_list], ["first", "second", "chart"])
-        for call, color in zip(self.generate.call_args_list, [(255, 215, 0), (0, 128, 128)]):
+        colors = set()
+        for call in self.generate.call_args_list:
             with Image.open(io.BytesIO(call.args[0][0])) as crop:
-                self.assertEqual(crop.getpixel((0, 0)), color)
+                colors.add(crop.getpixel((0, 0)))
+        self.assertEqual(colors, {(255, 215, 0), (0, 128, 128)})
         texture = self.client.get(self.base + "/jobs/" + job["job_id"] + "/textures/2",
                                   headers=HEADERS)
         self.assertEqual(texture.json()["number"], 2)
@@ -288,6 +291,57 @@ class ExtractorTests(unittest.TestCase):
         self.assertEqual(job["state"], "blocked")
         self.assertIn("existe déjà", job["message"])
         self.generate.assert_not_called()
+
+    def test_nine_workers_overlap_and_keep_the_original_numbering(self):
+        started = threading.Barrier(9)
+        crops = {number: (bytes([number]), "image/png") for number in range(1, 10)}
+        def generate(crop, *_args, **_kwargs):
+            started.wait(timeout=5)
+            return crop[0] + b"png"
+        def verify(stage, crop, png, **kwargs):
+            self.assertEqual(png[0], crop[0] + b"png")
+            return True, ["VYG"]
+        self.generate.side_effect = generate
+        self.check.side_effect = verify
+        result = extractor.build_numbered_textures(
+            crops, "prompt", key="test", meter=Mock(), progress=Mock(), workers=9,
+        )
+        self.assertEqual(list(result), list(range(1, 10)))
+        self.assertEqual([entry[0][0] for entry in result.values()], list(range(1, 10)))
+
+    def test_rejected_texture_stops_queuing_new_generations(self):
+        release_checks = threading.Barrier(2)
+        crops = {number: (bytes([number]), "image/png") for number in range(1, 6)}
+        self.generate.side_effect = lambda crop, *_args, **_kwargs: crop[0]
+        def verify(stage, crop, png, **kwargs):
+            release_checks.wait(timeout=5)
+            return False, []
+        self.check.side_effect = verify
+        with self.assertRaises(extractor.PatternRejected):
+            extractor.build_numbered_textures(
+                crops, "prompt", key="test", meter=Mock(), progress=Mock(), workers=2,
+            )
+        self.assertEqual(self.generate.call_count, 2)
+
+    def test_openai_respects_rate_limit_but_does_not_retry_quota(self):
+        limited = Mock(status_code=429, headers={"Retry-After": "1"})
+        limited.json.return_value = {"error": {"code": "rate_limit_exceeded"}}
+        good = Mock(status_code=200)
+        quota = Mock(status_code=429)
+        quota.json.return_value = {"error": {"code": "insufficient_quota"}}
+        for response, expected in ((limited, 2), (quota, 1), (Mock(status_code=503), 1)):
+            with patch.object(extractor, "openai_connection") as connection, \
+                    patch.object(extractor.time, "sleep") as pause, \
+                    patch.object(extractor, "_RATE_LIMIT_UNTIL", 0):
+                session = connection.return_value.__enter__.return_value
+                session.post.side_effect = [response, good]
+                if expected == 2:
+                    self.assertIs(extractor._openai("images/edits", key="test"), good.json.return_value)
+                    pause.assert_called_once()
+                else:
+                    with self.assertRaises(extractor.OpenAIError):
+                        extractor._openai("images/edits", key="test")
+                self.assertEqual(session.post.call_count, expected)
 
     def test_changed_photo_or_inventory_blocks_before_write(self):
         for change in ("photo", "inventory"):
