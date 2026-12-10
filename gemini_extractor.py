@@ -384,6 +384,10 @@ class ApplyRequest(BaseModel):
     reconcile: bool = False
 
 
+class PrepareRequest(BaseModel):
+    existing_textures: list[str]
+
+
 def make_router(*, etsy_request, shop_id, api_key, invalidate_inventory, app_secret=lambda: None):
     router = APIRouter(prefix="/gemini-extractor", tags=["texture-extractor"])
     jobs = {}
@@ -460,7 +464,7 @@ def make_router(*, etsy_request, shop_id, api_key, invalidate_inventory, app_sec
         with lock:
             job.update(state=state, message=message, touched=time.monotonic(), **data)
 
-    def prepare(job, openai_key):
+    def prepare(job, openai_key, existing_textures):
         def meter(stage, cost):
             with lock:
                 job.setdefault("cost_usd", {})[stage] = cost
@@ -526,9 +530,15 @@ def make_router(*, etsy_request, shop_id, api_key, invalidate_inventory, app_sec
                 if crops is None:
                     finish(job, "blocked", "Aucune planche de motifs numérotés fiable. Fiche inchangée.")
                     return
+                if existing:
+                    crops = {number: crop for number, crop in crops.items()
+                             if f"{existing}{number}" not in existing_textures}
+                    if not crops:
+                        finish(job, "blocked", f"Toutes les textures de {existing} existent déjà.")
+                        return
                 textures, candidates, total_size = {}, [], 0
-                for number, crop in crops.items():
-                    finish(job, "generating", f"Extraction du motif {number}/{len(crops)}…")
+                for position, (number, crop) in enumerate(crops.items(), 1):
+                    finish(job, "generating", f"Extraction du motif n°{number} · {position}/{len(crops)}…")
                     stage = f"generation:{number}"
                     meter(stage, None)
                     png = generate_image(crop, prompt + "\nThe reference is only this numbered choice. "
@@ -537,7 +547,7 @@ def make_router(*, etsy_request, shop_id, api_key, invalidate_inventory, app_sec
                     total_size += len(png)
                     if total_size > MAX_BATCH_BYTES:
                         raise ValueError("Série trop volumineuse")
-                    finish(job, "validating", f"Vérification du motif {number}/{len(crops)}…")
+                    finish(job, "validating", f"Vérification du motif n°{number} · {position}/{len(crops)}…")
                     stage = f"similarity:{number}"
                     meter(stage, None)
                     accepted, proposals = check_images("similarity", crop, (png, "image/png"),
@@ -597,10 +607,10 @@ def make_router(*, etsy_request, shop_id, api_key, invalidate_inventory, app_sec
     @router.get("/{listing_id}/capabilities", dependencies=auth)
     def capabilities(listing_id: int, response: Response):
         response.headers["Cache-Control"] = "no-store"
-        return {"short_sku": True, "usage_cost": True, "numbered_designs": True}
+        return {"short_sku": True, "usage_cost": True, "numbered_designs": True, "skip_existing_textures": True}
 
     @router.post("/{listing_id}/prepare", dependencies=auth, status_code=202)
-    def start(listing_id: int, response: Response,
+    def start(listing_id: int, response: Response, options: PrepareRequest = None,
               supplied_key: str = Header(default="", alias="X-Orderify-OpenAI-Key")):
         response.headers["Cache-Control"] = "no-store"
         if listing_id <= 0:
@@ -610,6 +620,10 @@ def make_router(*, etsy_request, shop_id, api_key, invalidate_inventory, app_sec
             raise HTTPException(503, "Clé OpenAI introuvable")
         if not re.fullmatch(r"[\x21-\x7e]{8,512}", openai_key):
             raise HTTPException(422, "Clé OpenAI invalide")
+        existing_textures = options.existing_textures if options else []
+        if len(existing_textures) > 10_000 or any(
+                not re.fullmatch(r"[A-Z0-9]{4,7}", name) for name in existing_textures):
+            raise HTTPException(422, "Index de textures invalide")
         with lock:
             for job_id, job in list(jobs.items()):
                 if job["state"] not in busy and time.monotonic() - job["touched"] > TTL:
@@ -631,7 +645,7 @@ def make_router(*, etsy_request, shop_id, api_key, invalidate_inventory, app_sec
             job = {"job_id": job_id, "listing_id": listing_id, "state": "queued",
                    "message": "Lecture de la fiche…", "touched": time.monotonic()}
             jobs[job_id] = job
-            threading.Thread(target=prepare, args=(job, openai_key), daemon=True).start()
+            threading.Thread(target=prepare, args=(job, openai_key, set(existing_textures)), daemon=True).start()
             return public(job)
 
     @router.get("/{listing_id}/jobs/{job_id}", dependencies=auth)

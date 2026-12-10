@@ -78,8 +78,8 @@ class ExtractorTests(unittest.TestCase):
         data = self.inventory if path.endswith("/inventory") else self.listing
         return Mock(status_code=200), copy.deepcopy(data)
 
-    def job(self):
-        response = self.client.post(self.base + "/prepare", headers=HEADERS)
+    def job(self, **kwargs):
+        response = self.client.post(self.base + "/prepare", headers=HEADERS, **kwargs)
         self.assertEqual(response.status_code, 202)
         job_id = response.json()["job_id"]
         for _ in range(50):
@@ -213,6 +213,17 @@ class ExtractorTests(unittest.TestCase):
         self.assertEqual(self.apply(job, sku="VYG")["outcome"], "applied")
         self.assertEqual({row["sku"] for row in self.inventory["products"]}, {"VYG"})
         self.assertEqual(sum(method == "PUT" for method, _ in self.calls), 1)
+
+    def test_existing_base_only_generates_missing_motifs(self):
+        self.configure_board()
+        for product in self.inventory["products"]:
+            product["sku"] = "VYG"
+        job = self.job(json={"existing_textures": ["VYG1", "OTH1"]})
+        self.assertEqual(job["state"], "ready")
+        self.assertEqual(list(job["texture_manifest"]), ["2"])
+        self.generate.assert_called_once()
+        self.assertEqual(self.apply(job, sku="VYG")["outcome"], "applied")
+        self.assertFalse(any(method == "PUT" for method, _ in self.calls))
 
     def test_chart_rejected_before_generating_if_visual_mapping_is_uncertain(self):
         self.configure_board(reject_mapping=True)
