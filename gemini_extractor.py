@@ -149,6 +149,10 @@ class PatternRejected(ValueError):
     pass
 
 
+class TextureStageError(RuntimeError):
+    pass
+
+
 VISUAL_REPAIRS = {
     "palette": "Match the reference colors exactly, especially the background hue and contrast.",
     "pattern": "Keep the exact pattern, grid scale, motif shapes and their relative placement.",
@@ -268,7 +272,7 @@ def check_images(stage, *images, key=None, meter=None, labels=(), explain=False)
         "model": model,
         "store": False,
         "reasoning": {"effort": "low"},
-        "max_output_tokens": 2000 if stage == "board" else 400,
+        "max_output_tokens": 2000 if stage == "board" else (1200 if stage == "similarity" else 400),
         "input": [{"role": "user", "content": content}],
         "text": {"format": {"type": "json_schema", "name": "texture_check", "strict": True,
             "schema": {"type": "object", "properties": fields,
@@ -277,6 +281,8 @@ def check_images(stage, *images, key=None, meter=None, labels=(), explain=False)
     if meter is not None:
         meter(stage, cost_from_usage(stage, model, data.get("usage")))
     if data.get("status") != "completed":
+        if (data.get("incomplete_details") or {}).get("reason") == "max_output_tokens":
+            raise ValueError("Vérification IA interrompue : réponse trop longue")
         raise ValueError("Vérification IA incomplète")
     replies = [part for item in data.get("output", []) if item.get("type") == "message"
                for part in item.get("content", [])]
@@ -425,39 +431,59 @@ def image_worker_limit():
     return max(1, min(configured, DEFAULT_IMAGE_WORKERS))
 
 
-def build_numbered_textures(crops, prompt, *, key, meter, progress, workers, saved=None, attempt=1):
+def build_numbered_textures(crops, prompt, *, key, meter, progress, workers, saved=None,
+                            pending_pngs=None, attempt=1):
     """A bounded pipeline: each worker generates then validates one numbered motif."""
     prompt += ("\nThe reference is only this numbered choice. Preserve its specific motif; "
                "do not add a number or a label.")
     cancelled = threading.Event()
+    unchecked = pending_pngs if pending_pngs is not None else {}
+    cache_lock = threading.Lock()
 
     def build(number, crop):
         if cancelled.is_set():
             return None
         reason = "uncertain"
+        action = "génération"
         try:
             with openai_connection():
                 for retry in range(2):
                     if retry and cancelled.is_set():
                         return None
                     suffix = f":{number}:{attempt}:{retry + 1}"
-                    stage = "generation" + suffix
-                    meter(stage, None)
-                    instruction = prompt if not retry else prompt + "\n" + VISUAL_REPAIRS[reason]
-                    png = generate_image(crop, instruction, key=key, meter=lambda _, cost: meter(stage, cost))
+                    with cache_lock:
+                        png = unchecked.get(number)
+                    if png is None:
+                        action = "génération"
+                        stage = "generation" + suffix
+                        meter(stage, None)
+                        instruction = prompt if not retry else prompt + "\n" + VISUAL_REPAIRS[reason]
+                        png = generate_image(crop, instruction, key=key, meter=lambda _, cost: meter(stage, cost))
+                        with cache_lock:
+                            if sum(map(len, unchecked.values())) + len(png) <= MAX_BATCH_BYTES:
+                                unchecked[number] = png
                     # Check outputs already billed even if a different motif failed.
+                    action = "vérification"
                     stage = "similarity" + suffix
                     meter(stage, None)
                     reply = check_images("similarity", crop, (png, "image/png"), key=key,
                                          meter=lambda _, cost: meter(stage, cost), explain=True)
+                    with cache_lock:
+                        unchecked.pop(number, None)
                     if reply[0]:
                         return png, digest(png), reply[1]
                     reason = (reply[2] if len(reply) > 2 and isinstance(reply[2], str)
                               and reply[2] in VISUAL_REPAIRS else "uncertain")
                 raise PatternRejected(f"Motif n°{number} refusé après deux essais : {VISUAL_LABELS[reason]}.")
-        except Exception:
+        except (PatternRejected, OpenAIError):
             cancelled.set()
             raise
+        except Exception as exc:
+            cancelled.set()
+            detail = str(exc) if type(exc) is ValueError and str(exc).startswith(
+                ("Vérification IA ", "Le PNG ", "Taille d’image ", "Format ou dimensions ")
+            ) else type(exc).__name__
+            raise TextureStageError(f"Motif n°{number} — {action} : {detail}.") from None
 
     textures = saved if saved is not None else {}
     total_size = sum(len(result[0]) for result in textures.values())
@@ -495,7 +521,7 @@ def build_numbered_textures(crops, prompt, *, key, meter, progress, workers, sav
                     total_size += len(result[0])
                     if total_size > MAX_BATCH_BYTES:
                         cancelled.set()
-                        failure = ValueError("Série trop volumineuse")
+                        failure = TextureStageError(f"Motif n°{number} — série supérieure à la limite de stockage.")
                         continue
                     textures[number] = result
                 progress(len(textures), len(crops), workers)
@@ -696,11 +722,12 @@ def make_router(*, etsy_request, shop_id, api_key, invalidate_inventory, app_sec
             with lock:
                 job.setdefault("cost_usd", {})[stage] = cost
 
-        def finish_series(before, context_sha, existing, board, crops, prompt, saved, attempt):
+        def finish_series(before, context_sha, existing, board, crops, prompt, saved, attempt, pending_pngs=None):
             def progress(done, total, workers):
                 finish(job, "generating", f"Extraction et vérification · {done}/{total} motifs · {workers} en parallèle…")
 
-            work = {"board": board, "crops": crops, "prompt": prompt, "saved": saved,
+            pending_pngs = pending_pngs if pending_pngs is not None else {}
+            work = {"board": board, "crops": crops, "prompt": prompt, "saved": saved, "pending_pngs": pending_pngs,
                     "attempt": attempt, "context_sha": context_sha}
             with lock:
                 # Bound retained work to one retryable batch. Do not silently
@@ -709,7 +736,7 @@ def make_router(*, etsy_request, shop_id, api_key, invalidate_inventory, app_sec
                     job["resume_work"] = work
             results = build_numbered_textures(crops, prompt, key=openai_key, meter=meter,
                                               progress=progress, workers=image_worker_limit(),
-                                              saved=saved, attempt=attempt)
+                                              saved=saved, pending_pngs=pending_pngs, attempt=attempt)
             textures = {number: result[0] for number, result in results.items()}
             manifest = {str(number): result[1] for number, result in results.items()}
             candidates = [candidate for result in results.values() for candidate in result[2]]
@@ -753,8 +780,9 @@ def make_router(*, etsy_request, shop_id, api_key, invalidate_inventory, app_sec
                     finish(job, "blocked", "Toutes les textures manquantes existent désormais.")
                     return
                 saved = {number: result for number, result in work["saved"].items() if number in crops}
+                pending = {number: png for number, png in work.get("pending_pngs", {}).items() if number in crops}
                 finish_series(before, context_sha, existing, work["board"], crops, work["prompt"],
-                              saved, work["attempt"] + 1)
+                              saved, work["attempt"] + 1, pending)
                 return
             prompt = (os.getenv("ORDERIFY_EXTRACTOR_PROMPT")
                       or Path(__file__).with_name("gemini_extractor_prompt.txt").read_text(encoding="utf-8"))
@@ -881,6 +909,14 @@ def make_router(*, etsy_request, shop_id, api_key, invalidate_inventory, app_sec
             finish(job, "blocked", f"{exc} Fiche inchangée.{message}")
         except OpenAIError as exc:
             finish(job, "failed", f"OpenAI : HTTP {exc.status}. Aucune écriture Etsy.")
+        except TextureStageError as exc:
+            work = job.get("resume_work")
+            message = ""
+            if work and work["attempt"] == 1:
+                message = (f" {len(work['saved'])} motif(s) validé(s), "
+                           f"{len(work['pending_pngs'])} PNG à revérifier conservés 30 min. "
+                           "Relance le même ID pour reprendre.")
+            finish(job, "failed", f"{exc} Aucune écriture Etsy.{message}")
         except Exception:
             finish(job, "failed", "Extraction ou vérification indisponible. Aucune écriture Etsy.")
 

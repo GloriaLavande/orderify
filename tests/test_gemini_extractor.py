@@ -359,6 +359,27 @@ class ExtractorTests(unittest.TestCase):
         self.assertEqual(self.generate.call_count, 4)
         self.assertTrue(all(call.args[0][0] in {b"\x01", b"\x02"} for call in self.generate.call_args_list))
 
+    def test_verifier_error_resumes_without_regenerating_billed_png(self):
+        self.configure_board()
+        original = self.check.side_effect
+        fail = True
+        def verify(stage, photo, *others, **kwargs):
+            if stage != "similarity":
+                return original(stage, photo, *others, **kwargs)
+            if fail:
+                raise ValueError("Vérification IA interrompue : réponse trop longue")
+            return True, ["VYG"], "none"
+        self.check.side_effect = verify
+        first = self.job()
+        self.assertEqual(first["state"], "failed")
+        self.assertIn("réponse trop longue", first["message"])
+        self.assertIn("PNG à revérifier", first["message"])
+        fail = False
+        second = self.job()
+        self.assertEqual(second["state"], "ready")
+        self.assertEqual(second["job_id"], first["job_id"])
+        self.assertEqual(self.generate.call_count, 2)
+
     def test_only_rejected_motif_gets_corrective_retry_and_batch_can_resume(self):
         self.configure_board()
         original_check = self.check.side_effect
