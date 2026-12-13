@@ -117,14 +117,16 @@ class ExtractorTests(unittest.TestCase):
         with patch.object(self, "etsy", return_value=(Mock(status_code=200), {"transactions": rows})) as etsy:
             self.assertEqual(self.client.get(path).status_code, 401)
             etsy.assert_not_called()
-            self.download.return_value = (self.png, "image/png")
-            response = self.client.get(path, headers=HEADERS)
+            pdf = b"%PDF-1.7\nBinary cover attachment"
+            with patch.object(extractor, "download_etsy_attachment", return_value=pdf) as download:
+                response = self.client.get(path, headers=HEADERS)
+                download.assert_called_once_with("https://i.etsystatic.com/blue-front")
             self.assertEqual(response.status_code, 200)
-            self.assertEqual(response.content, self.png)
+            self.assertEqual(response.content, pdf)
+            self.assertEqual(response.headers["Content-Type"], "application/octet-stream")
             self.assertEqual(response.headers["Cache-Control"], "private, no-store")
             etsy.assert_called_once_with("GET", "/shops/4/receipts/9")
-            self.download.assert_called_once_with("https://i.etsystatic.com/blue-front")
-            self.download.reset_mock()
+            self.download.assert_not_called()
             rows[1]["variations"].pop()
             self.assertEqual(self.client.get(path, headers=HEADERS).status_code, 404)
             self.download.assert_not_called()

@@ -110,7 +110,7 @@ def inspect_image(blob, *, generated=False):
     return {"JPEG": "image/jpeg", "PNG": "image/png", "WEBP": "image/webp"}[kind]
 
 
-def download_photo(url):
+def download_etsy_attachment(url):
     parsed = urlsplit(url)
     if (parsed.scheme != "https" or parsed.netloc != "i.etsystatic.com"
             or not parsed.path.startswith("/") or parsed.fragment):
@@ -125,7 +125,13 @@ def download_photo(url):
                 data.extend(block)
                 if len(data) > MAX_IMAGE_BYTES:
                     raise ValueError("Photo Etsy trop volumineuse")
-    blob = bytes(data)
+    if not data:
+        raise ValueError("Pièce jointe vide")
+    return bytes(data)
+
+
+def download_photo(url):
+    blob = download_etsy_attachment(url)
     mime = inspect_image(blob)
     with Image.open(io.BytesIO(blob)) as source:
         if source.getexif().get(274, 1) != 1:
@@ -977,12 +983,13 @@ def make_router(*, etsy_request, shop_id, api_key, invalidate_inventory, app_sec
         if len(links) != 1:
             raise HTTPException(422, "Plusieurs fichiers pour la même face")
         try:
-            blob, mime = download_photo(links[0])
+            blob = download_etsy_attachment(links[0])
         except requests.RequestException:
             raise HTTPException(502, "Téléchargement Etsy indisponible") from None
         except (ValueError, OSError):
             raise HTTPException(422, "Photo Etsy inaccessible, invalide ou trop volumineuse") from None
-        return Response(content=blob, media_type=mime, headers={"Cache-Control": "private, no-store"})
+        return Response(content=blob, media_type="application/octet-stream",
+                        headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
 
     @router.get("/missing", dependencies=auth)
     def missing_skus(response: Response):
