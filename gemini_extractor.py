@@ -27,6 +27,7 @@ SIZE = (1024, 1536)
 MAX_IMAGE_BYTES = 12 * 1024 * 1024
 TTL = 30 * 60
 MAX_JOBS = 8
+MAX_ACTIVE_LISTINGS = 3
 MAX_DESIGNS = 20
 MAX_BATCH_BYTES = 60 * 1024 * 1024
 DEFAULT_IMAGE_WORKERS = 9
@@ -730,9 +731,8 @@ def make_router(*, etsy_request, shop_id, api_key, invalidate_inventory, app_sec
             work = {"board": board, "crops": crops, "prompt": prompt, "saved": saved, "pending_pngs": pending_pngs,
                     "attempt": attempt, "context_sha": context_sha}
             with lock:
-                # Bound retained work to one retryable batch. Do not silently
-                # discard it just because another listing is processed.
-                if not any(other is not job and "resume_work" in other for other in jobs.values()):
+                retained = sum("resume_work" in other for other in jobs.values() if other is not job)
+                if retained < MAX_ACTIVE_LISTINGS:
                     job["resume_work"] = work
             results = build_numbered_textures(crops, prompt, key=openai_key, meter=meter,
                                               progress=progress, workers=image_worker_limit(),
@@ -773,11 +773,12 @@ def make_router(*, etsy_request, shop_id, api_key, invalidate_inventory, app_sec
                     finish(job, "blocked", "La fiche ou la planche a changé. Relance pour repartir de zéro.")
                     return
                 crops = {number: crop for number, crop in work["crops"].items()
-                         if not existing or f"{existing}{number}" not in existing_textures}
+                         if not existing or texture_key(f"{existing}{number}") not in existing_textures}
                 if not crops:
                     with lock:
                         job.pop("resume_work", None)
-                    finish(job, "blocked", "Toutes les textures manquantes existent désormais.")
+                    finish(job, "blocked", "Toutes les textures manquantes existent désormais.",
+                           available_sku=existing)
                     return
                 saved = {number: result for number, result in work["saved"].items() if number in crops}
                 pending = {number: png for number, png in work.get("pending_pngs", {}).items() if number in crops}
@@ -874,9 +875,10 @@ def make_router(*, etsy_request, shop_id, api_key, invalidate_inventory, app_sec
                     return
                 if existing:
                     crops = {number: crop for number, crop in crops.items()
-                             if f"{existing}{number}" not in existing_textures}
+                             if texture_key(f"{existing}{number}") not in existing_textures}
                     if not crops:
-                        finish(job, "blocked", f"Toutes les textures de {existing} existent déjà.")
+                        finish(job, "blocked", f"Toutes les textures de {existing} existent déjà.",
+                               available_sku=existing)
                         return
                 finish_series(before, context_sha, existing, board, crops, prompt, {}, 1)
                 return
@@ -884,7 +886,8 @@ def make_router(*, etsy_request, shop_id, api_key, invalidate_inventory, app_sec
                 finish(job, "blocked", "La première photo ne montre pas une seule coque exploitable.")
                 return
             if existing and texture_key(existing) in existing_textures:
-                finish(job, "blocked", f"La texture de {existing} existe déjà. Aucun PNG généré.")
+                finish(job, "blocked", f"La texture de {existing} existe déjà. Aucun PNG généré.",
+                       available_sku=existing)
                 return
             finish(job, "generating", "Extraction du motif…")
             meter("generation", None)
@@ -921,7 +924,7 @@ def make_router(*, etsy_request, shop_id, api_key, invalidate_inventory, app_sec
             finish(job, "failed", "Extraction ou vérification indisponible. Aucune écriture Etsy.")
 
     def public(job, include_texture=False):
-        fields = ("job_id", "listing_id", "state", "message", "outcome")
+        fields = ("job_id", "listing_id", "state", "message", "outcome", "available_sku")
         result = {field: job[field] for field in fields if field in job}
         if "cost_usd" in job:
             result["cost_usd"] = dict(job["cost_usd"])
@@ -938,11 +941,64 @@ def make_router(*, etsy_request, shop_id, api_key, invalidate_inventory, app_sec
     auth = [Depends(authorize)]
     busy = {"queued", "checking", "generating", "validating", "applying"}
 
+    @router.get("/missing", dependencies=auth)
+    def missing_skus(response: Response):
+        """List active shop listings whose complete inventory has no SKU."""
+        response.headers["Cache-Control"] = "no-store"
+        listings = []
+        offset = 0
+        while True:
+            page = read(
+                f"/shops/{shop_id()}/listings",
+                params={"state": "active", "limit": 100, "offset": offset},
+            )
+            results = page.get("results") or []
+            if not isinstance(results, list):
+                raise HTTPException(502, "Catalogue Etsy invalide")
+            listings.extend(item for item in results if isinstance(item, dict))
+            if len(results) < 100:
+                break
+            offset += len(results)
+
+        missing = []
+        incompatible = []
+        unreadable = []
+        for listing in listings:
+            listing_id = listing.get("listing_id")
+            if not isinstance(listing_id, int) or listing_id <= 0:
+                continue
+            try:
+                before = inventory_payload(raw_inventory(listing_id))
+                products = before.get("products") or []
+                if not products:
+                    raise ValueError("Inventaire vide")
+                skus = [str(product.get("sku") or "").strip() for product in products]
+            except Exception:
+                unreadable.append(listing_id)
+                continue
+            if not any(skus):
+                missing.append({
+                    "listing_id": listing_id,
+                    "title": str(listing.get("title") or ""),
+                    "url": listing.get("url"),
+                    "variant_count": len(products),
+                })
+            elif any(not sku for sku in skus) or len(set(skus)) != 1:
+                incompatible.append(listing_id)
+
+        return {
+            "count_active": len(listings),
+            "count_missing": len(missing),
+            "listings": missing,
+            "incompatible_listing_ids": incompatible,
+            "unreadable_listing_ids": unreadable,
+        }
+
     @router.get("/{listing_id}/capabilities", dependencies=auth)
     def capabilities(listing_id: int, response: Response):
         response.headers["Cache-Control"] = "no-store"
         return {"short_sku": True, "usage_cost": True, "numbered_designs": True,
-                "skip_existing_textures": True, "reuse_single_sku": True,
+                "skip_existing_textures": True, "reuse_single_sku": True, "parallel_listings": True,
                 "image_workers": image_worker_limit()}
 
     @router.post("/{listing_id}/prepare", dependencies=auth, status_code=202)
@@ -967,10 +1023,8 @@ def make_router(*, etsy_request, shop_id, api_key, invalidate_inventory, app_sec
             for job in jobs.values():
                 if job["listing_id"] == listing_id and job["state"] in busy | {"ready"}:
                     return public(job)
-            if any(job["state"] in busy for job in jobs.values()):
+            if sum(job["state"] in busy | {"ready"} for job in jobs.values()) >= MAX_ACTIVE_LISTINGS:
                 raise HTTPException(429, "Extracteur occupé, réessayer plus tard")
-            if any(job["state"] == "ready" and "manifest" in job for job in jobs.values()):
-                raise HTTPException(429, "Terminer la série déjà préparée avant d’en démarrer une autre")
             for job in jobs.values():
                 if (job["listing_id"] == listing_id and job["state"] in {"blocked", "failed"}
                         and "resume_work" in job):
@@ -1059,7 +1113,8 @@ def make_router(*, etsy_request, shop_id, api_key, invalidate_inventory, app_sec
             if not payload.reconcile:
                 if job is None or job["state"] != "ready" or time.monotonic() - job["touched"] > TTL:
                     raise HTTPException(409, "Une préparation fraîche et validée est requise")
-                if any(other["state"] == "applying" for other in jobs.values()):
+                if any(other["listing_id"] == listing_id and other["state"] == "applying"
+                       for other in jobs.values()):
                     raise HTTPException(409, "Autre écriture Etsy en cours")
                 finish(job, "applying", "Écriture Etsy en cours…", sku=payload.sku)
             elif job is not None and job.get("outcome") == "not_applied":

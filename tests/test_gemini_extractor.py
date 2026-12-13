@@ -34,7 +34,7 @@ class ExtractorTests(unittest.TestCase):
                             "is_enabled": bool(index), "readiness_state_id": 7 + index}]}
             for index, (style, amount) in enumerate([("No strap", 2865), ("Rotate&Detach", 2499)])
         ]
-        self.listing = {"shop_id": 4, "title": "Case", "shipping_profile_id": 5}
+        self.listing = {"listing_id": LISTING, "shop_id": 4, "title": "Case", "shipping_profile_id": 5}
         self.calls = []
         photo = io.BytesIO()
         Image.new("RGB", extractor.SIZE, "blue").save(photo, "PNG")
@@ -76,6 +76,8 @@ class ExtractorTests(unittest.TestCase):
                 {"rank": 2, "listing_image_id": 71, "url_fullxfull": "second"},
                 {"rank": 1, "listing_image_id": 70, "url_fullxfull": "first"},
             ]}
+        if path == "/shops/4/listings":
+            return Mock(status_code=200), {"results": [copy.deepcopy(self.listing)]}
         data = self.inventory if path.endswith("/inventory") else self.listing
         return Mock(status_code=200), copy.deepcopy(data)
 
@@ -110,6 +112,50 @@ class ExtractorTests(unittest.TestCase):
         self.assertTrue(self.client.get(path, headers=HEADERS).json()["short_sku"])
         self.assertEqual(self.calls, [])
         self.generate.assert_not_called()
+
+    def test_multiple_listings_prepare_concurrently_with_a_capacity_limit(self):
+        release = threading.Event()
+        all_started = threading.Barrier(extractor.MAX_ACTIVE_LISTINGS + 1)
+
+        def generate(*args, **kwargs):
+            all_started.wait(timeout=5)
+            release.wait(timeout=5)
+            return self.png
+
+        self.generate.side_effect = generate
+        job_paths = []
+        try:
+            for listing_id in range(LISTING, LISTING + extractor.MAX_ACTIVE_LISTINGS):
+                base = f"/gemini-extractor/{listing_id}"
+                response = self.client.post(base + "/prepare", headers=HEADERS)
+                self.assertEqual(response.status_code, 202)
+                job_paths.append(base + "/jobs/" + response.json()["job_id"])
+            all_started.wait(timeout=5)
+            extra = LISTING + extractor.MAX_ACTIVE_LISTINGS
+            response = self.client.post(f"/gemini-extractor/{extra}/prepare", headers=HEADERS)
+            self.assertEqual(response.status_code, 429)
+        finally:
+            release.set()
+        for path in job_paths:
+            for _ in range(50):
+                result = self.client.get(path, headers=HEADERS).json()
+                if result["state"] == "ready":
+                    break
+                time.sleep(.01)
+            self.assertEqual(result["state"], "ready")
+
+    def test_missing_catalog_only_returns_fully_blank_active_inventory(self):
+        path = "/gemini-extractor/missing"
+        self.assertEqual(self.client.get(path).status_code, 401)
+        result = self.client.get(path, headers=HEADERS).json()
+        self.assertEqual(result["count_active"], 1)
+        self.assertEqual(result["count_missing"], 1)
+        self.assertEqual(result["listings"][0]["listing_id"], LISTING)
+
+        self.inventory["products"][0]["sku"] = "ABC"
+        result = self.client.get(path, headers=HEADERS).json()
+        self.assertEqual(result["count_missing"], 0)
+        self.assertEqual(result["incompatible_listing_ids"], [LISTING])
 
     def test_existing_etsy_app_can_sign_preparation_with_mockify_key(self):
         self.key = ""
@@ -324,6 +370,7 @@ class ExtractorTests(unittest.TestCase):
             product["sku"] = "Book-7"
         job = self.job(json={"existing_textures": ["BOOK7"]})
         self.assertEqual(job["state"], "blocked")
+        self.assertEqual(job["available_sku"], "Book-7")
         self.assertIn("existe déjà", job["message"])
         self.generate.assert_not_called()
 
