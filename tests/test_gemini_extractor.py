@@ -288,6 +288,15 @@ class ExtractorTests(unittest.TestCase):
         self.assertEqual({row["sku"] for row in self.inventory["products"]}, {"VYG"})
         self.assertEqual(sum(method == "PUT" for method, _ in self.calls), 1)
 
+    def test_forced_second_photo_does_not_scan_other_photos_or_generate_on_rejection(self):
+        self.configure_board()
+        job = self.job(json={"existing_textures": [], "board_photo": 2})
+        self.assertEqual(job["state"], "blocked")
+        self.assertIn("Photo 2 imposée", job["message"])
+        self.assertEqual([call.args[0] for call in self.download.call_args_list], ["first", "second"])
+        self.assertFalse(any(call.args[0] == "eligibility" for call in self.check.call_args_list))
+        self.generate.assert_not_called()
+
     def test_existing_base_only_generates_missing_motifs(self):
         self.configure_board()
         for product in self.inventory["products"]:

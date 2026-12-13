@@ -21,7 +21,7 @@ from urllib.parse import urlsplit
 import requests
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from PIL import Image, ImageOps
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 SIZE = (1024, 1536)
@@ -385,10 +385,20 @@ def grid_board_choices(photo):
                 centers.append(((left + right) / (2 * w), (top + bottom) / (2 * h)))
 
     # Each badge sits just beyond the upper-left edge of its case.
-    anchors = [[(x, y) for x, y in centers if abs(x - cx) < .053 and abs(y - cy) < .065]
-               for cy in (.254, .515, .764) for cx in (.133, .406, .678)]
-    if any(len(group) != 1 for group in anchors):
+    anchors = [[(x, y) for x, y in centers if abs(x - cx) < .055 and abs(y - cy) < .065]
+               for cy in (.254, .515, .764) for cx in (.130, .407, .680)]
+    # One badge can merge with a similarly coloured pattern (e.g. tartan n°5).
+    # Interpolate its location from the other eight; the existing vision check
+    # still has to read and confirm the actual printed number.
+    missing = [i for i, group in enumerate(anchors) if not group]
+    if len(missing) > 1 or any(len(group) > 1 for group in anchors):
         return None
+    if missing:
+        i = missing[0]
+        row, col = divmod(i, 3)
+        xs = [anchors[r * 3 + col][0][0] for r in range(3) if r != row]
+        ys = [anchors[row * 3 + c][0][1] for c in range(3) if c != col]
+        anchors[i] = [(sum(xs) / 2, sum(ys) / 2)]
     centers = [group[0] for group in anchors]
     dxs = [centers[i + 1][0] - centers[i][0] for i in (0, 1, 3, 4, 6, 7)]
     dys = [centers[i + 3][1] - centers[i][1] for i in range(6)]
@@ -643,6 +653,7 @@ class ApplyRequest(BaseModel):
 
 class PrepareRequest(BaseModel):
     existing_textures: list[str]
+    board_photo: int | None = Field(default=None, ge=2, le=20, strict=True)
 
 
 def make_router(*, etsy_request, shop_id, api_key, invalidate_inventory, app_secret=lambda: None):
@@ -796,9 +807,16 @@ def make_router(*, etsy_request, shop_id, api_key, invalidate_inventory, app_sec
                       or Path(__file__).with_name("gemini_extractor_prompt.txt").read_text(encoding="utf-8"))
             if not prompt.strip() or len(prompt) > 32_000:
                 raise ValueError("Prompt invalide")
-            finish(job, "checking", "Vérification de la première photo…")
-            meter("eligibility", None)
-            decision = check_images("eligibility", photo, key=openai_key, meter=meter)
+            forced = job.get("board_photo")
+            if forced is not None:
+                if forced > len(ranked):
+                    finish(job, "blocked", f"La fiche n’a que {len(ranked)} photos : photo {forced} introuvable.")
+                    return
+                decision = "multiple"
+            else:
+                finish(job, "checking", "Vérification de la première photo…")
+                meter("eligibility", None)
+                decision = check_images("eligibility", photo, key=openai_key, meter=meter)
             if decision == "multiple":
                 if existing and not re.fullmatch(r"[A-Z0-9]{2,4}[A-Z]", existing):
                     finish(job, "blocked", "SKU de base non compatible avec la série.")
@@ -806,7 +824,8 @@ def make_router(*, etsy_request, shop_id, api_key, invalidate_inventory, app_sec
                 board, crops = None, None
                 expected_numbers = numbered_inventory_choices(before)
                 diagnostics = []
-                for index, image in enumerate(ranked[1:], 2):
+                photos = [(forced, ranked[forced - 1])] if forced else enumerate(ranked[1:], 2)
+                for index, image in photos:
                     finish(job, "checking", f"Recherche de la planche numérotée · photo {index}/{len(ranked)}…")
                     try:
                         candidate = photo_at(image)
@@ -878,7 +897,9 @@ def make_router(*, etsy_request, shop_id, api_key, invalidate_inventory, app_sec
                         diagnostics.append(f"photo {index} : {', '.join(dict.fromkeys(reasons))}")
                 if crops is None:
                     details = f" Détails : {' ; '.join(diagnostics[:3])}." if diagnostics else ""
-                    finish(job, "blocked", f"Aucune planche de motifs numérotés fiable. Fiche inchangée.{details}")
+                    message = (f"Photo {forced} imposée : planche non validée. " if forced else
+                               "Aucune planche de motifs numérotés fiable. ")
+                    finish(job, "blocked", f"{message}Fiche inchangée.{details}")
                     return
                 if existing:
                     crops = {number: crop for number, crop in crops.items()
@@ -1049,6 +1070,7 @@ def make_router(*, etsy_request, shop_id, api_key, invalidate_inventory, app_sec
         response.headers["Cache-Control"] = "no-store"
         return {"short_sku": True, "usage_cost": True, "numbered_designs": True,
                 "skip_existing_textures": True, "reuse_single_sku": True, "parallel_listings": True,
+                "force_board_photo": True,
                 "image_workers": image_worker_limit()}
 
     @router.post("/{listing_id}/prepare", dependencies=auth, status_code=202)
@@ -1063,6 +1085,7 @@ def make_router(*, etsy_request, shop_id, api_key, invalidate_inventory, app_sec
         if not re.fullmatch(r"[\x21-\x7e]{8,512}", openai_key):
             raise HTTPException(422, "Clé OpenAI invalide")
         existing_textures = options.existing_textures if options else []
+        board_photo = options.board_photo if options else None
         if len(existing_textures) > 10_000 or any(
                 not re.fullmatch(r"[A-Z0-9]{1,64}", name) for name in existing_textures):
             raise HTTPException(422, "Index de textures invalide")
@@ -1072,11 +1095,14 @@ def make_router(*, etsy_request, shop_id, api_key, invalidate_inventory, app_sec
                     del jobs[job_id]
             for job in jobs.values():
                 if job["listing_id"] == listing_id and job["state"] in busy | {"ready"}:
+                    if board_photo is not None and job.get("board_photo") != board_photo:
+                        raise HTTPException(409, "Une préparation utilise déjà une autre photo")
                     return public(job)
             if sum(job["state"] in busy | {"ready"} for job in jobs.values()) >= MAX_ACTIVE_LISTINGS:
                 raise HTTPException(429, "Extracteur occupé, réessayer plus tard")
             for job in jobs.values():
                 if (job["listing_id"] == listing_id and job["state"] in {"blocked", "failed"}
+                        and (board_photo is None or job.get("board_photo") == board_photo)
                         and "resume_work" in job):
                     if job["resume_work"]["attempt"] >= 2:
                         return public(job)
@@ -1092,7 +1118,7 @@ def make_router(*, etsy_request, shop_id, api_key, invalidate_inventory, app_sec
                 del jobs[oldest["job_id"]]
             job_id = secrets.token_hex(16)
             job = {"job_id": job_id, "listing_id": listing_id, "state": "queued",
-                   "message": "Lecture de la fiche…", "touched": time.monotonic()}
+                   "message": "Lecture de la fiche…", "touched": time.monotonic(), "board_photo": board_photo}
             jobs[job_id] = job
             threading.Thread(target=prepare, args=(job, openai_key, set(existing_textures)), daemon=True).start()
             return public(job)
