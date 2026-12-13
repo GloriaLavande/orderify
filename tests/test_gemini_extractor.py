@@ -106,6 +106,29 @@ class ExtractorTests(unittest.TestCase):
         self.assertEqual(self.calls, [])
         self.generate.assert_not_called()
 
+    def test_custom_cover_uses_labeled_photo_of_the_exact_transaction(self):
+        path = "/gemini-extractor/custom-cover/9/42/front"
+        def transaction(identifier, color):
+            return {"transaction_id": identifier, "sku": "CUSTO1", "variations": [
+                {"formatted_name": "Back cover image", "formatted_value": f"https://i.etsystatic.com/{color}-back"},
+                {"formatted_name": "Front cover image", "formatted_value": f"https://i.etsystatic.com/{color}-front"},
+            ]}
+        rows = [transaction(41, "red"), transaction(42, "blue")]
+        with patch.object(self, "etsy", return_value=(Mock(status_code=200), {"transactions": rows})) as etsy:
+            self.assertEqual(self.client.get(path).status_code, 401)
+            etsy.assert_not_called()
+            self.download.return_value = (self.png, "image/png")
+            response = self.client.get(path, headers=HEADERS)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.content, self.png)
+            self.assertEqual(response.headers["Cache-Control"], "private, no-store")
+            etsy.assert_called_once_with("GET", "/shops/4/receipts/9")
+            self.download.assert_called_once_with("https://i.etsystatic.com/blue-front")
+            self.download.reset_mock()
+            rows[1]["variations"].pop()
+            self.assertEqual(self.client.get(path, headers=HEADERS).status_code, 404)
+            self.download.assert_not_called()
+
     def test_short_sku_capability_requires_auth_without_accessing_etsy(self):
         path = self.base + "/capabilities"
         self.assertEqual(self.client.get(path).status_code, 401)

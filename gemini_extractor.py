@@ -4,6 +4,7 @@ import base64
 import copy
 import hashlib
 import hmac
+import html
 import io
 import json
 import os
@@ -940,6 +941,48 @@ def make_router(*, etsy_request, shop_id, api_key, invalidate_inventory, app_sec
 
     auth = [Depends(authorize)]
     busy = {"queued", "checking", "generating", "validating", "applying"}
+
+    @router.get("/custom-cover/{receipt_id}/{transaction_id}/{face}", dependencies=auth)
+    def custom_cover(receipt_id: int, transaction_id: int, face: str):
+        if face not in {"front", "back"}:
+            raise HTTPException(422, "Face invalide")
+        try:
+            receipt = read(f"/shops/{shop_id()}/receipts/{receipt_id}")
+        except ValueError:
+            raise HTTPException(502, "Commande Etsy indisponible") from None
+        matches = [item for item in receipt.get("transactions", [])
+                   if item.get("transaction_id") == transaction_id]
+        if len(matches) != 1:
+            raise HTTPException(404, "Article introuvable")
+        item = matches[0]
+        sku = str(item.get("sku") or "").strip().upper()
+        if not sku and item.get("listing_id"):
+            try:
+                listing_id = int(item["listing_id"])
+                about(listing_id)
+                products = raw_inventory(listing_id).get("products") or []
+                skus = {str(product.get("sku") or "").strip().upper() for product in products}
+                if skus == {"CUSTO1"}:
+                    sku = "CUSTO1"
+            except ValueError:
+                raise HTTPException(502, "SKU Etsy indisponible") from None
+        if sku != "CUSTO1":
+            raise HTTPException(422, "SKU custom non pris en charge")
+        label = f"{face} cover image"
+        links = [html.unescape(str(option.get("formatted_value") or "").strip())
+                 for option in item.get("variations", [])
+                 if str(option.get("formatted_name") or "").strip().casefold() == label]
+        if not links or links == [""]:
+            raise HTTPException(404, "Photo manquante")
+        if len(links) != 1:
+            raise HTTPException(422, "Plusieurs fichiers pour la même face")
+        try:
+            blob, mime = download_photo(links[0])
+        except requests.RequestException:
+            raise HTTPException(502, "Téléchargement Etsy indisponible") from None
+        except (ValueError, OSError):
+            raise HTTPException(422, "Photo Etsy inaccessible, invalide ou trop volumineuse") from None
+        return Response(content=blob, media_type=mime, headers={"Cache-Control": "private, no-store"})
 
     @router.get("/missing", dependencies=auth)
     def missing_skus(response: Response):
